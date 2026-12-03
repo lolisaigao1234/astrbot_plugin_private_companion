@@ -13,6 +13,7 @@ from companion_v2.adapters.astrbot.memory_push import memory_push_provider
 from companion_v2.capabilities.memory_push import MemoryPushRecord, push_memory
 from companion_v2.execution.models import TaskError
 from tests.group_host_support import GroupFixture
+from tests.multi_host_support import MultiFixture, multi_config
 
 
 class ExternalMemoryRegistryTests(unittest.IsolatedAsyncioTestCase):
@@ -457,6 +458,44 @@ class ExternalMemoryHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         prepared = await self.prepared("external-lazy-facade-race")
         self.assertIn("你喜欢听雨声。", prepared["prompt_instruction"])
         self.assertEqual(len(self.reads), 1)
+
+
+class FollowWindowLinkedMemoryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    """A window that follows AstrBot's own persona ([%None]) with a linked-read memory provider."""
+
+    def setUp(self):
+        super().setUp()
+        self.controller = self.make_controller(multi_config(personas=[
+            dict(bot_id=bot, persona_id="[%None]", role_id="role-a") for bot in ("bot-a", "bot-b")]))
+
+    async def asyncSetUp(self):
+        from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+
+        self.app = await self.start_host()
+        self.plugin = object()
+        self.native.get_all_stars = lambda: [NS(star_cls=self.plugin, activated=True)]
+        self.api = UnifiedCompanionExtensionAPI(self.controller)
+        self.addCleanup(self.api.close_memory_providers)
+        self.scopes = []
+        self.api.register_memory_provider("linked_reader", plugin=self.plugin, read=self.read,
+                                          linked_memory_read=True)
+
+    async def read(self, request):
+        self.scopes.append(memory_provider_registry(self.native).authorize_memory_read(request))
+        return {"items": [{"id": "watch-1", "content": "昨天一起看了猫猫视频。"}]}
+
+    async def prepared(self, target, identifier):
+        result = await self.controller.prepare_core_reply(self.event(target, identifier, "看了什么视频"))
+        self.assertTrue(result.is_success, result.failure)
+        return result.unwrap()
+
+    async def test_unshared_window_reads_its_own_memory_with_follow_window_persona(self):
+        with self.assertNoLogs("astrbot_host.external_memory", "WARNING"):
+            prepared = await self.prepared("first", "follow-window-recall")
+        self.assertIn("昨天一起看了猫猫视频。", prepared["prompt_instruction"])
+        scope, = self.scopes
+        self.assertEqual((scope["group_id"], scope["persona_id"]), (None, ""))
+        self.assertEqual([member["native_account_id"] for member in scope["members"]], ["200"])
 
 
 if __name__ == "__main__":

@@ -46,10 +46,15 @@ def read_scope(application, context, purpose):
     resolve = getattr(application, "private_account_link_resolve", None)
     if not callable(persona) or not callable(resolve):
         raise TaskError("account_link_memory_scope_unavailable", "current memory persona and routes are required")
-    native_persona = persona(current)
-    if not native_persona:
-        raise TaskError("account_link_memory_scope_unavailable", "one current native persona is required")
     shared = bool(group and group.get("memory", {}).get("enabled") is True)
+    if not shared:
+        # Reading only one's own memory needs no same-persona proof, so a
+        # follow-window placeholder may read as "" instead of failing.
+        own = getattr(application, "private_account_link_own_memory_persona", None)
+        persona = own if callable(own) else persona
+    native_persona = persona(current)
+    if not isinstance(native_persona, str) or (shared and not native_persona):
+        raise TaskError("account_link_memory_scope_unavailable", "one current native persona is required")
     if group and shared and group["persona_id"] != native_persona:
         raise TaskError("account_link_memory_scope_changed", "linked persona changed")
     members = group["members"] if shared else [current]

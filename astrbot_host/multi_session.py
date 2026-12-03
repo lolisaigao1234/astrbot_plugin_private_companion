@@ -871,8 +871,10 @@ class MultiHostSession:
         self.application.contact_schedule.bind_connection_gate(connection_guard.available)
         self.application.agenda_background.bind_connection_gate(connection_guard.available)
         self.application.outbound.bind_connection_gate(connection_guard.available)
-        from companion_v2.relationships.account_link_context import persona_for
+        from companion_v2.relationships.account_link_context import own_memory_persona_for, persona_for
         self.application.private_account_link_persona = lambda member: persona_for(self.settings, member)
+        self.application.private_account_link_own_memory_persona = (
+            lambda member: own_memory_persona_for(self.settings, member))
         self.application.private_account_link_resolve = self._linked_private_context
         self.application.private_account_link_memory_identity = self._linked_memory_identity
         self.application.runtime.private_account_link_persona = lambda member: self.application.private_account_link_persona(member)

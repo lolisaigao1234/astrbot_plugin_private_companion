@@ -25,15 +25,28 @@ def has_legacy_takeover(settings, member):
         or target.target_id in link.alias_target_ids for link in links)
 
 
-def persona_for(settings, member):
+FOLLOW_WINDOW = "[%None]"
+
+
+def _mapped_persona(settings, member):
     if has_legacy_takeover(settings, member):
         return None
     ids = {row.persona_id for row in settings.personas
            if row.bot_id == member["bot_id"] and row.role_id == member["role_id"]}
     # Ambiguous role-to-persona mappings cannot establish same-persona consent.
-    selected = next(iter(ids)) if len(ids) == 1 else None
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def persona_for(settings, member):
+    selected = _mapped_persona(settings, member)
     # A follow-window placeholder is not proof of the same actual persona.
-    return selected if selected and selected != "[%None]" else None
+    return selected if selected and selected != FOLLOW_WINDOW else None
+
+
+def own_memory_persona_for(settings, member):
+    """Persona of an unshared memory read; "" when the window follows AstrBot's own persona."""
+    selected = _mapped_persona(settings, member)
+    return "" if selected == FOLLOW_WINDOW else selected or None
 
 
 def linked_context(application, context, *, at, before=None):
