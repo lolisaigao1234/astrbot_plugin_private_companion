@@ -273,10 +273,11 @@ class ExternalMemoryHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         from astrbot_host.external_memory import prepare_external_memory
 
         prepared = await self.prepared("external-warning")
-        for read, expected in ((AsyncMock(side_effect=RuntimeError("private provider detail")),
-                                "error_type=TaskError code=external_memory_callback_failed"),
-                               (AsyncMock(return_value={"private provider detail": []}),
-                                "error_type=ValueError code=")):
+        for read, expected, detail in ((AsyncMock(side_effect=RuntimeError("private provider detail")),
+                                        "error_type=TaskError code=external_memory_callback_failed",
+                                        "memory provider callback failed"),
+                                       (AsyncMock(return_value={"items": "private provider detail"}),
+                                        "error_type=ValueError code=", "items list")):
             self.register(read=read)
             with self.assertLogs("astrbot_host.external_memory", "WARNING") as logs:
                 material = await prepare_external_memory(self.native, self.app, prepared["context"],
@@ -285,6 +286,7 @@ class ExternalMemoryHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             message, = logs.output
             self.assertTrue(message.endswith(expected), message)
             self.assertNotIn("private provider detail", message)
+            self.assertNotIn(detail, message)
 
     async def test_recall_enforces_budget_and_rechecks_policy_after_await(self):
         from astrbot_host.external_memory import prepare_external_memory
@@ -522,7 +524,7 @@ class FollowWindowLinkedMemoryTests(MultiFixture, unittest.IsolatedAsyncioTestCa
         second = (await self.prepared("second", "follow-window-second"))["context"]
         self.scopes.clear()
         links = PrivateAccountLinks(self.controller.runtime)
-        links.configure(first, [first, second], persona_id="[%None]", expected_revision=links.read()["revision"],
+        links.configure(first, [first, second], persona_id="original", expected_revision=links.read()["revision"],
                         share_context=False, operation_key="share-memory", operator_id="admin",
                         at=self.clock.now(), memory={"enabled": True, "history": "since_enabled",
                                                      "confirmation": CONFIRMATION})
