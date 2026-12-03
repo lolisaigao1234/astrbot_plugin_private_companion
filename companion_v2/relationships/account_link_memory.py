@@ -46,17 +46,21 @@ def read_scope(application, context, purpose):
     resolve = getattr(application, "private_account_link_resolve", None)
     if not callable(persona) or not callable(resolve):
         raise TaskError("account_link_memory_scope_unavailable", "current memory persona and routes are required")
-    native_persona = persona(current)
-    if not native_persona:
-        raise TaskError("account_link_memory_scope_unavailable", "one current native persona is required")
     shared = bool(group and group.get("memory", {}).get("enabled") is True)
+    # Shared groups need the strict same-persona proof. Reading only one's own
+    # memory does not, so a follow-window placeholder may read as "" there.
+    own = getattr(application, "private_account_link_own_memory_persona", None)
+    member_persona = own if not shared and callable(own) else persona
+    native_persona = member_persona(current)
+    if not isinstance(native_persona, str) or (shared and not native_persona):
+        raise TaskError("account_link_memory_scope_unavailable", "one current native persona is required")
     if group and shared and group["persona_id"] != native_persona:
         raise TaskError("account_link_memory_scope_changed", "linked persona changed")
     members = group["members"] if shared else [current]
     scopes = []
     for member in members:
         original = resolve(member)
-        if member_for(original) != member or persona(member) != native_persona:
+        if member_for(original) != member or member_persona(member) != native_persona:
             raise TaskError("account_link_memory_scope_changed", "linked route or persona changed")
         require(application.tasks.check_context_access(original, action="conversation.reply", observed_at=application.now()))
         application.memory.writer.access.check(original)

@@ -30,6 +30,19 @@ class AccountLinkPersonaTests(unittest.TestCase):
         for ids in [(), ("[%None]",), ("original", "different")]:
             self.assertIsNone(persona_for(settings(*ids), member))
 
+    def test_own_memory_persona_reads_follow_window_as_no_persona(self):
+        from companion_v2.relationships.account_link_context import own_memory_persona_for
+        member = member_for(context("a"))
+        def settings(*ids, window_links=()):
+            return NS(personas=[NS(bot_id="bot-a", role_id="role-a", persona_id=i) for i in ids],
+                window_links=list(window_links), private_target=lambda *args: NS(target_id="alias"))
+        self.assertEqual(own_memory_persona_for(settings("original"), member), "original")
+        self.assertEqual(own_memory_persona_for(settings("[%None]"), member), "")
+        for ids in [(), ("original", "[%None]")]:
+            self.assertIsNone(own_memory_persona_for(settings(*ids), member))
+        takeover = NS(mode="primary", primary_target_id="primary", alias_target_ids=("alias",))
+        self.assertIsNone(own_memory_persona_for(settings("[%None]", window_links=[takeover]), member))
+
     def test_legacy_takeover_cannot_be_mistaken_for_original_route_sharing(self):
         from companion_v2.relationships.account_link_context import persona_for
         settings = NS(personas=[NS(bot_id="bot-a", role_id="role-a", persona_id="original")],
