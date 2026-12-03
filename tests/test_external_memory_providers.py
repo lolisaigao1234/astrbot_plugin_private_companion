@@ -269,6 +269,23 @@ class ExternalMemoryHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.star.activated = False
         self.assertEqual(external_memory_section(material, self.app, prepared["context"]), "")
 
+    async def test_failed_recall_warning_names_the_error_code_without_detail(self):
+        from astrbot_host.external_memory import prepare_external_memory
+
+        prepared = await self.prepared("external-warning")
+        for read, expected in ((AsyncMock(side_effect=RuntimeError("private provider detail")),
+                                "error_type=TaskError code=external_memory_callback_failed"),
+                               (AsyncMock(return_value={"private provider detail": []}),
+                                "error_type=ValueError code=")):
+            self.register(read=read)
+            with self.assertLogs("astrbot_host.external_memory", "WARNING") as logs:
+                material = await prepare_external_memory(self.native, self.app, prepared["context"],
+                                                          prepared["native_input"])
+            self.assertIsNone(material)
+            message, = logs.output
+            self.assertTrue(message.endswith(expected), message)
+            self.assertNotIn("private provider detail", message)
+
     async def test_recall_enforces_budget_and_rechecks_policy_after_await(self):
         from astrbot_host.external_memory import prepare_external_memory
 

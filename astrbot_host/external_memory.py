@@ -103,7 +103,9 @@ async def _read_external_memory(native_context, application, context, *, query="
         return {"provider_id": entry.provider_id, "items": items, "_context_key": context.key,
                 "_registry": registry, "_registration": entry, "_request": request}
     except Exception as error:
-        logger.warning("[CompanionV2] 外部记忆召回未注入 error_type=%s", type(error).__name__)
+        # The code is a fixed identifier; the message may carry provider detail.
+        logger.warning("[CompanionV2] 外部记忆召回未注入 error_type=%s code=%s", type(error).__name__,
+                       error.code if isinstance(error, TaskError) else "")
         return None
 
 
