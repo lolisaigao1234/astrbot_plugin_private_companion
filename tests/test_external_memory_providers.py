@@ -514,6 +514,24 @@ class FollowWindowLinkedMemoryTests(MultiFixture, unittest.IsolatedAsyncioTestCa
         self.assertEqual((scope["group_id"], scope["persona_id"]), (None, ""))
         self.assertEqual([member["native_account_id"] for member in scope["members"]], ["200"])
 
+    async def test_memory_sharing_group_still_rejects_follow_window_persona(self):
+        from companion_v2.relationships.account_link_memory import CONFIRMATION
+        from companion_v2.relationships.account_links import PrivateAccountLinks
+
+        first = (await self.prepared("first", "follow-window-first"))["context"]
+        second = (await self.prepared("second", "follow-window-second"))["context"]
+        self.scopes.clear()
+        links = PrivateAccountLinks(self.controller.runtime)
+        links.configure(first, [first, second], persona_id="[%None]", expected_revision=links.read()["revision"],
+                        share_context=False, operation_key="share-memory", operator_id="admin",
+                        at=self.clock.now(), memory={"enabled": True, "history": "since_enabled",
+                                                     "confirmation": CONFIRMATION})
+        with self.assertLogs("astrbot_host.external_memory", "WARNING") as logs:
+            prepared = await self.prepared("first", "follow-window-shared")
+        self.assertNotIn("昨天一起看了猫猫视频。", prepared["prompt_instruction"])
+        self.assertEqual(self.scopes, [])
+        self.assertIn("code=account_link_memory_scope_unavailable", logs.output[0])
+
 
 if __name__ == "__main__":
     unittest.main()
