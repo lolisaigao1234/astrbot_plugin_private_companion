@@ -164,9 +164,10 @@ class TelegramOfflineDeliveryTests(TelegramHostFixture, unittest.IsolatedAsyncio
                    if method == "sendChatAction"]
         self.assertEqual(actions, ["upload_photo"])
         deliveries = [(method, body) for method, body in self.requests if method in {"sendPhoto", "sendMessage"}]
-        self.assertEqual([method for method, _ in deliveries], ["sendPhoto", "sendMessage"])
-        self.assertIn(image_bytes(), deliveries[0][1])
-        self.assertIn(b"stream+final", deliveries[1][1])
+        # The managed core stream delivers each part as it completes, in the order the model wrote them.
+        self.assertEqual([method for method, _ in deliveries], ["sendMessage", "sendPhoto"])
+        self.assertIn(b"stream+final", deliveries[0][1])
+        self.assertIn(image_bytes(), deliveries[1][1])
 
     async def test_native_context_keeps_private_delivery_and_trace(self):
         from astrbot.core.platform.astr_message_event import current_message_event
