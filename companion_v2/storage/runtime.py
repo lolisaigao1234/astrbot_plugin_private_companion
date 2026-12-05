@@ -16,6 +16,7 @@ import time
 from typing import Iterator
 
 from .sqlite_tuning import SqliteTuningProfile, active_sqlite_tuning_profile, tuning_profile
+from .read_cache import RevisionReadCache
 from .tuning_config import active_write_batch_window_ms
 from .write_batcher import WriteBehindBatcher
 
@@ -242,6 +243,10 @@ from .schema import (
 
 class StorageOpenError(RuntimeError):
     """The V2 store could not be opened or did not match the requested installation."""
+
+
+class StorageReaderBusyError(StorageOpenError):
+    """All read connections remained occupied past the acquisition deadline."""
 
 
 class StorageTransactionNestingError(StorageOpenError):
@@ -522,6 +527,8 @@ class StorageRuntime:
     WRITER_CACHED_STATEMENTS = 128
     _CONFIGURATION_WAL_TRUNCATE_MIN_BYTES = 256 * 1024
     SLOW_OPERATION_SECONDS = 2.0
+    READER_POOL_WAIT_SECONDS = 5.0
+    READER_POOL_WARNING_INTERVAL_SECONDS = 60.0
     SLOW_TRANSACTION_BODY_WARNING_SECONDS = 5.0
     # Same window as the two rate-limited diagnostics this repository already
     # trusts: ProactiveScheduler._write_diagnostic(minimum_interval=60) and
@@ -583,6 +590,23 @@ class StorageRuntime:
             "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
         ),
+        (
+            "operations",
+            "idx_operations_owner_created",
+            "CREATE INDEX IF NOT EXISTS idx_operations_owner_created "
+            "ON operations(owner, created_at DESC)",
+        ),
+        (
+            "runtime_metadata",
+            "idx_runtime_metadata_core_tool_task",
+            "CREATE INDEX IF NOT EXISTS idx_runtime_metadata_core_tool_task "
+            "ON runtime_metadata("
+            "json_extract(value, '$.action'), "
+            "json_extract(value, '$.origin_key'), "
+            "json_extract(value, '$.state'), "
+            "json_extract(value, '$.task_id')) "
+            "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' AND json_valid(value)",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024
@@ -620,6 +644,7 @@ class StorageRuntime:
         self._creating_readers = 0
         self._active_readers = 0
         self._reader_closing = False
+        self._last_reader_pool_warning = float("-inf")
         self._meta_cache_lock = Lock()
         self._table_exists_cache: dict[str, tuple[bool, int]] = {}
         self._unhashed_context_cache: dict[tuple[str, str], tuple[int, int, int, bool]] = {}
@@ -643,6 +668,7 @@ class StorageRuntime:
         self._transaction_rollback_epoch = 0
         self._configuration_only = False
         self._configuration_store: StorageRuntime | None = None
+        self._read_cache = RevisionReadCache(self)
         self._write_batcher = WriteBehindBatcher(
             self,
             window_seconds=active_write_batch_window_ms() / 1000.0,
@@ -655,6 +681,17 @@ class StorageRuntime:
     @property
     def reader_pool_size(self) -> int:
         return self._reader_pool_size
+
+    @property
+    def read_cache(self) -> RevisionReadCache:
+        return self._read_cache
+
+    def invalidate_read_cache(self) -> None:
+        """Drop all cached revision-keyed read projections on this runtime."""
+        self._read_cache.clear()
+        config_store = self._configuration_store
+        if config_store is not None and config_store is not self:
+            config_store.invalidate_read_cache()
 
     def apply_tuning_profile(
         self,
@@ -1092,6 +1129,7 @@ class StorageRuntime:
                 self._table_exists_cache.clear()
                 self._unhashed_context_cache.clear()
                 self._initialized_schemas.clear()
+            self._read_cache.clear()
             configuration_store = self._configuration_store
             self._configuration_store = None
         finally:
@@ -1247,6 +1285,8 @@ class StorageRuntime:
                         "slow_child": False,
                         "writer_owned": writer_owned,
                         "snapshot_epoch": snapshot_epoch,
+                        "snapshot_data_version": (self._read_cache.snapshot_data_version()
+                                                  if not writer_owned else None),
                         "table_cache": {},
                     }
                     self._read_snapshot_diagnostics.current = diagnostic
@@ -1278,6 +1318,9 @@ class StorageRuntime:
         need_create = False
         create_generation = 0
         create_profile: SqliteTuningProfile | None = None
+        wait_started = None
+        timed_out = False
+        warning = None
         with self._reader_condition:
             while True:
                 if self._reader_closing or self._connection is None:
@@ -1293,7 +1336,27 @@ class StorageRuntime:
                     create_generation = self._reader_generation
                     create_profile = self._tuning_profile
                     break
-                self._reader_condition.wait()
+                now = time.monotonic()
+                if wait_started is None:
+                    wait_started = now
+                remaining = self.READER_POOL_WAIT_SECONDS - (now - wait_started)
+                if remaining <= 0:
+                    timed_out = True
+                    if now - self._last_reader_pool_warning >= self.READER_POOL_WARNING_INTERVAL_SECONDS:
+                        self._last_reader_pool_warning = now
+                        warning = (round((now - wait_started) * 1000),
+                                   self._active_readers - self._creating_readers, len(self._idle_readers),
+                                   len(self._all_readers), self._creating_readers, self._reader_pool_size)
+                    break
+                self._reader_condition.wait(timeout=remaining)
+
+        if timed_out:
+            if warning is not None:
+                logger.warning(
+                    "V2 SQLite reader pool exhausted pool_wait_ms=%d active=%d idle=%d all=%d creating=%d capacity=%d",
+                    *warning,
+                )
+            raise StorageReaderBusyError("V2 SQLite reader pool exhausted")
 
         if need_create:
             assert create_profile is not None
@@ -1341,16 +1404,17 @@ class StorageRuntime:
         finally:
             self._read_connections.depth = 0
             self._read_connections.connection = None
+            retire = False
             try:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
             except sqlite3.Error:
-                pass
-            retire = False
+                retire = True
             with self._reader_condition:
                 conn_gen = self._reader_generations.get(id(connection), -1)
                 if (
-                    conn_gen != self._reader_generation
+                    retire
+                    or conn_gen != self._reader_generation
                     or len(self._all_readers) > self._reader_pool_size
                 ):
                     retire = True
@@ -1422,6 +1486,21 @@ class StorageRuntime:
                 diagnostic["slow_child"] = True
             self._report_slow_operation("read_all", started, lock_acquired, finished,
                                         statement=statement)
+
+    async def read_one_async(self, statement: str, parameters: tuple[object, ...] = ()) -> sqlite3.Row | None:
+        """Run ``read_one`` on a worker thread so large SQLite scans never freeze the event loop."""
+        import asyncio
+        return await asyncio.to_thread(self.read_one, statement, parameters)
+
+    async def read_all_async(self, statement: str, parameters: tuple[object, ...] = ()) -> tuple[sqlite3.Row, ...]:
+        """Run ``read_all`` on a worker thread so large SQLite scans never freeze the event loop."""
+        import asyncio
+        return await asyncio.to_thread(self.read_all, statement, parameters)
+
+    async def run_read_async(self, func, *args, **kwargs):
+        """Offload a synchronous read-only DB routine onto a worker thread."""
+        import asyncio
+        return await asyncio.to_thread(func, *args, **kwargs)
 
     def _read_connection(self, stack: ExitStack) -> sqlite3.Connection:
         if self._write_owner_thread_id == get_ident():

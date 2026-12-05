@@ -3,12 +3,18 @@
 from dataclasses import dataclass, field
 import base64
 import json
+import logging
 import math
 import re
 from types import MappingProxyType
 
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
 from companion_v2.device.prompt_image import PhonePromptImage
+from companion_v2.execution.json_extract import (
+    extract_unique_json_object,
+    strict_json,
+    unwrap_code_fence,
+)
 from companion_v2.execution.models import digest, encode, encode_prompt
 from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
 from companion_v2.model_gateway.media_budget import (
@@ -51,48 +57,21 @@ REPLY_CONTRACT = (
 )
 
 BACKGROUND_OUTPUT_NOTES = {
-    "role_state": "本轮是后台状态维护。只输出包含 energy、hunger、health、sleep、busy、mood、location、cycle、presence、online_mode、conditions 的完整 JSON 对象；字段类型遵循本轮状态协议，不写聊天回复。",
+    "role_state": "本轮是后台状态维护。只输出包含 energy、hunger、health、sleep、busy、mood、location、cycle、presence、online_mode、conditions 的完整 JSON 对象。可以选填 review_after_minutes（整数或 null）。字段类型遵循本轮状态协议，不写聊天回复。",
     "calendar_planning": "本轮是后台日程规划。仅输出本轮模式要求的 JSON 对象：daily/horizon 使用 items，refine 使用 detail，intervention 使用 changes；不写聊天回复或额外说明。",
     "role_self_review": (
         "本轮是后台自我复盘。只输出一个 JSON 对象，顶层只允许 summary 和 guidance 两个字段："
         "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条必须且只能包含 "
         "kind、observation、next_action、confidence、evidence_handles、expires_at。"
         "kind 只能取 try_next_time、keep、ask_user、no_change；confidence 是 0 到 1 的数字；"
-        "evidence_handles 必须只引用材料里实际出现的 evidence_handle（形如 e_…），至少一个；"
+        "evidence_handles 从本轮 evidence[].handle 中至少选一个原样复制，保留完整前缀与内容；"
         "expires_at 是带时区的 ISO 8601 时间且晚于当前时间；next_action 写成角色给自己留心的一句短提醒。"
         "不要输出顶层 review、candidates、safety_check 等其它结构，不要 Markdown 围栏或解释。"
     ),
 }
 
 
-def strict_json(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON field")
-            result[key] = value
-        return result
-    def constant(_):
-        raise ValueError("nonfinite JSON number")
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-
-
-_CODE_FENCE = re.compile(r"\A```[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)\r?\n?```[ \t]*\Z", re.S)
-
-
-def unwrap_code_fence(text):
-    """Strip exactly one Markdown fence that wraps the whole response.
-
-    Some relays drop ``response_format=json_object`` yet still ask the model for
-    JSON, and Claude-style replies come back as ```json … ```. Only a response
-    that is *entirely* one fence is unwrapped; any explanation outside the fence
-    still reaches the strict parser and is rejected, so the contract stays tight.
-    """
-    if not isinstance(text, str):
-        return text
-    match = _CODE_FENCE.match(text.strip())
-    return match.group(1).strip() if match is not None else text
+logger = logging.getLogger(__name__)
 
 
 def tool_alias(action):
@@ -492,13 +471,42 @@ def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
-    json_text = unwrap_code_fence(raw_text)
-    value = strict_json(json_text)
+    try:
+        extracted = extract_unique_json_object(raw_text)
+    except json.JSONDecodeError:
+        if wire.output_format not in {"calendar_planning", "role_state"} or len(raw_text) > 65536:
+            raise
+        from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+        sap = parse_json_dict_tolerant(
+            raw_text,
+            allow_truncation_repair=wire.output_format == "role_state",
+            reject_duplicate_keys=True,
+            reject_nonfinite=True,
+        )
+        if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
+            raise
+        remaining = raw_text.replace(sap.raw_span, "", 1)
+        if any(marker in remaining for marker in "{}[]"):
+            raise
+        value = sap.value
+        json_text = encode(value)
+    else:
+        json_text = extracted.json_text
+        value = extracted.value
+        if extracted.parse_state == "salvaged":
+            logger.warning(
+                "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
+                "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
+                wire.output_format, len(raw_text), len(json_text), extracted.prose_chars,
+            )
     if wire.output_format != "conversation":
-        if not isinstance(value, dict) or len(raw_text) > 65536:
+        if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
             raise ValueError("private writing requires a bounded structured result")
-        # The journal owner validates fields and provenance before saving anything.
-        return ModelDraft(json_text if wire.output_format == "content_authoring" else raw_text, ()), ()
+        # Always return the clean extracted json_text so downstream json.loads()
+        # works for every non-conversation format (proactive_contact, role_state,
+        # calendar_planning, content_authoring, etc.).
+        return ModelDraft(json_text, ()), ()
     if not isinstance(value, dict) or set(value) not in (
             {"text", "claims"}, {"text", "claims", "images"},
             {"action", "text", "claims"}, {"action", "text", "claims", "images"}):

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import base64
 import json
+from random import getrandbits
 from typing import Callable
 
 import aiohttp
 
-from .comfyui_service import ComfyUIService
-from .comfyui_workflows import fill_workflow, validate_mapping
+from .comfyui_service import ComfyDownloadError, ComfyUIService
+from .comfyui_workflows import append_prompt_warnings, fill_workflow, validate_mapping
 from .image_operations import inspect_image
 from .image_preparation_task import PreparationError
 
@@ -22,6 +23,7 @@ class NativeClient:
         self.backend, self.config = backend, config
         self.comfy = ComfyUIService(config, directory) if backend == "comfyui" else None
         self.session = None
+        self._pending_comfy_warnings: list[dict] = []
 
     async def close(self):
         if self.comfy is not None:
@@ -70,11 +72,20 @@ class NativeClient:
         check()
         if not isinstance(definitions, dict) or any(node["class_type"] not in definitions for node in plan["workflow"].values()):
             raise PreparationError("workflow_nodes_missing")
-        validate_mapping(plan["workflow"], plan["mapping"], definitions)
-        fields = plan["mapping"]["fields"]
+        mapping = validate_mapping(plan["workflow"], plan["mapping"], definitions)
+        fields = mapping["fields"]
         values = {"positive_prompt": prompt["positive"], **plan["parameters"]}
         if "negative_prompt" in fields:
             values["negative_prompt"] = prompt["negative"]
+        seed_fields = [name for name, field in fields.items()
+                       if field["kind"] == "number" and field["input_name"] in {"seed", "noise_seed"}]
+        if seed_fields:
+            configured = self.config.get("parameters", {})
+            default_seed = configured.get(plan["operation"], {}).get("seed", configured.get("seed"))
+            seed = values.pop("seed", default_seed)
+            for name in seed_fields:
+                if fields[name]["mode"] != "preserve":
+                    values[name] = getrandbits(32) if seed in (None, -1) else seed
         for binding in plan["reference_bindings"]:
             check()
             raw = references[binding["input_id"]]
@@ -93,9 +104,31 @@ class NativeClient:
                 values[binding["slot"]] = "/".join(v for v in (str(uploaded.get("subfolder", "")), uploaded["name"]) if v)
                 record_upload(binding["input_id"])
             check()
-        return fill_workflow(plan["workflow"], plan["mapping"], values)
+        self._pending_comfy_warnings = [
+            item for item in append_prompt_warnings(plan["workflow"], mapping)
+            if not item.get("is_negative")
+        ]
+        return fill_workflow(plan["workflow"], mapping, values)
 
     async def submit_comfy(self, workflow: dict, output_node: str) -> str:
+        from ..image_prompt_capture import write_submission
+        texts = {}
+        for node_id, node in workflow.items():
+            inputs = node.get("inputs", {}) if isinstance(node, dict) else {}
+            for key, value in inputs.items():
+                lowered = str(key).lower()
+                if (isinstance(value, str) and value and any(term in lowered for term in ("text", "prompt", "string"))
+                        and not any(term in lowered for term in ("image", "mask", "file"))):
+                    texts.setdefault(str(node_id), {})[str(key)] = value
+        texts = {node: fields for node, fields in texts.items() if fields}
+        comfy_warnings = list(self._pending_comfy_warnings)
+        self._pending_comfy_warnings = []
+        write_submission(
+            "comfyui",
+            {"workflow_text_inputs": texts},
+            boundary="prompt_workflow",
+            warnings=comfy_warnings or None,
+        )
         result = await self.request("POST", "/prompt", json={"client_id": self.comfy.client_id, "prompt": workflow})
         task_id = result.get("prompt_id") if isinstance(result, dict) else None
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 256:
@@ -108,18 +141,23 @@ class NativeClient:
         return await self.comfy.get_result(task_id)
 
     async def download_comfy(self, url: str) -> bytes:
-        if not url.startswith(self.config["base_url"] + "/view?"):
+        base_url = (
+            self.comfy.base_url
+            if self.comfy is not None
+            else str(self.config.get("base_url") or "").strip().rstrip("/")
+        )
+        if not base_url or not url.startswith(base_url + "/view?"):
             raise PreparationError("output_unavailable")
-        session = await self._http()
-        async with session.get(url, allow_redirects=False) as response:
-            if response.status != 200:
-                raise PreparationError("output_unavailable")
-            raw = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                raw.extend(chunk)
-                if len(raw) > 50 * 1024 * 1024:
-                    raise PreparationError("output_size_limit")
-            return bytes(raw)
+        if self.comfy is None:
+            raise PreparationError("output_unavailable")
+        try:
+            return await self.comfy._download_bytes(url)
+        except ComfyDownloadError as exc:
+            if exc.code == "output_size_limit":
+                raise PreparationError("output_size_limit") from exc
+            if exc.code == "output_redirect_blocked":
+                raise PreparationError("output_redirect_blocked") from exc
+            raise PreparationError("output_unavailable") from exc
 
     async def cancel_comfy(self, task_id: str, output_node: str) -> dict:
         self.comfy._tasks[task_id] = output_node
@@ -138,6 +176,11 @@ class NativeClient:
                                inpainting_mask_invert=0, mask_blur=0, inpaint_full_res=False)
         else:
             payload.pop("denoising_strength", None)
+        from ..image_prompt_capture import write_submission
+        write_submission("sd_webui", {"prompt": payload["prompt"], "negative_prompt": payload["negative_prompt"]},
+                         parameters={key: payload[key] for key in
+                                     ("width", "height", "steps", "cfg_scale", "seed", "sampler_name") if key in payload},
+                         boundary="json_request_body")
         value = await self.request("POST", "/sdapi/v1/" + ("img2img" if plan["operation"] in {"edit", "mask_edit"} else "txt2img"),
                                    json=payload, limit=96 * 1024 * 1024,
                                    timeout=aiohttp.ClientTimeout(total=int(self.config.get("timeout_seconds", 300))))

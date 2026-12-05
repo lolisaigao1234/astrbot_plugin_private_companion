@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,6 +26,12 @@ from companion_v2.conversation.date_context import (
     PERSONAL_DATE_INSTRUCTION,
     project_interaction_gap,
 )
+from companion_v2.conversation.desktop_presence import (
+    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
+    DESKTOP_LIVE_CAPTURE_PART_ID,
+    DESKTOP_PRESENCE_INSTRUCTION,
+    format_live_capture_frame_text,
+)
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
@@ -32,12 +39,17 @@ from companion_v2.conversation.life_context import LIFE_INSTRUCTION
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.media.understanding import ASTRBOT_ANIMATED_IMAGE_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
-from companion_v2.conversation.participation_prompts import STATIC_GROUP_PARTICIPATION_RULES
+from companion_v2.conversation.participation_prompts import (
+    STATIC_GROUP_PARTICIPATION_RULES,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+)
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
+from companion_v2.conversation.state_context import FEELING_ONLY_STATE_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
+from companion_v2.conversation.trailing_meta import TRAILING_META_STATIC_INSTRUCTION
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
@@ -62,7 +74,7 @@ from companion_v2.adapters.astrbot.voice_stt import (
     trusted_stt_extra_with_source,
 )
 
-from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
     GROUP_INSTRUCTION,
@@ -70,9 +82,20 @@ from .core_reply_context import (
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
     SENT_CONTINUATION_INSTRUCTION,
 )
+from .core_reply_mobile import (
+    desktop_live_capture_window_settings,
+    screen_observer_for,
+)
 
 
+logger = logging.getLogger(__name__)
 _POLICY = CORE_REPLY_POLICY + "\n" + PRIVATE_REPLY_INSTRUCTION
+_SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder"})
+_PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
+_PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息 · ([^】]+)】\n")
+_PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
+_INTERNAL_PROTOCOL_TAG_RE = re.compile(r"<<[A-Z0-9_:-]+>>")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
 _CONTEXT_PREFIX = "<companion_v2_context>\n"
 _CONTEXT_SUFFIX = "\n</companion_v2_context>"
 _HOST_KB_RESULTS_MARKER = "[Related Knowledge Base Results]:"
@@ -98,6 +121,7 @@ _COMMON_HOISTED_RULES = (
     ALMANAC_INSTRUCTION,
     PERSONAL_DATE_INSTRUCTION,
     STATE_INSTRUCTION,
+    FEELING_ONLY_STATE_INSTRUCTION,
     MOOD_REPLY_INSTRUCTION,
     CYCLE_INSTRUCTION,
     CYCLE_VARIATION,
@@ -110,6 +134,7 @@ _COMMON_HOISTED_RULES = (
     KNOWLEDGE_INSTRUCTION,
     MEMBER_CLUE_INSTRUCTION,
     _EMOJI_EXPRESSION_INSTRUCTION,
+    TRAILING_META_STATIC_INSTRUCTION,
 )
 _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     SENT_CONTINUATION_INSTRUCTION,
@@ -123,6 +148,8 @@ _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     PHONE_CONTEXT_INSTRUCTION,
     LOCATION_CONTEXT_INSTRUCTION,
     DEVICE_CONTEXT_INSTRUCTION,
+    DESKTOP_PRESENCE_INSTRUCTION,
+    DESKTOP_LIVE_CAPTURE_INSTRUCTION,
     LEGACY_MEMORY_INSTRUCTION,
 )), key=len, reverse=True))
 _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
@@ -137,10 +164,11 @@ _COMMON_RULE_ENTRIES = (
     ("almanac", ALMANAC_INSTRUCTION),
     ("personal_date", PERSONAL_DATE_INSTRUCTION),
     ("role_state", STATE_INSTRUCTION),
+    ("role_state_feeling_only", FEELING_ONLY_STATE_INSTRUCTION),
     ("mood", MOOD_REPLY_INSTRUCTION),
     ("cycle", CYCLE_INSTRUCTION),
     ("cycle", CYCLE_VARIATION),
-    ("role_state", STATE_BAND_INSTRUCTION),
+    ("state_band", STATE_BAND_INSTRUCTION),
     ("schedule", ORCHESTRATED_SCHEDULE_RULES),
     ("schedule", CONTINUOUS_SCHEDULE_RULES),
     ("expression_style", EXPRESSION_STYLE_INSTRUCTION),
@@ -149,6 +177,7 @@ _COMMON_RULE_ENTRIES = (
     ("knowledge", KNOWLEDGE_INSTRUCTION),
     ("knowledge_member", MEMBER_CLUE_INSTRUCTION),
     ("emoji", _EMOJI_EXPRESSION_INSTRUCTION),
+    ("trailing_meta", TRAILING_META_STATIC_INSTRUCTION),
 )
 _PRIVATE_RULE_ENTRIES = (
     ("sent_messages", SENT_CONTINUATION_INSTRUCTION),
@@ -162,6 +191,8 @@ _PRIVATE_RULE_ENTRIES = (
     ("phone", PHONE_CONTEXT_INSTRUCTION),
     ("location", LOCATION_CONTEXT_INSTRUCTION),
     ("device", DEVICE_CONTEXT_INSTRUCTION),
+    ("desktop_presence", DESKTOP_PRESENCE_INSTRUCTION),
+    ("desktop_live_capture", DESKTOP_LIVE_CAPTURE_INSTRUCTION),
     ("legacy_memory", LEGACY_MEMORY_INSTRUCTION),
 )
 _GROUP_RULE_ENTRIES = (
@@ -169,7 +200,9 @@ _GROUP_RULE_ENTRIES = (
     ("private_group_context", PRIVATE_GROUP_CONTEXT_INSTRUCTION),
     ("group_core", STATIC_GROUP_PARTICIPATION_RULES),
 )
-_COMMON_STATIC_CONTRACT = "\n".join((_STATIC_CONTRACT_HEADER, *(rule for _, rule in _COMMON_RULE_ENTRIES)))
+_COMMON_STATIC_CONTRACT = "\n".join(
+    (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag != "role_state_feeling_only"))
+)
 _PRIVATE_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _PRIVATE_RULE_ENTRIES)))
 _GROUP_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _GROUP_RULE_ENTRIES)))
 
@@ -195,12 +228,26 @@ def build_static_contract(scope_kind, features=None):
     else:
         return "", (), ""
 
+    pre_settled_group = bool(
+        scope_kind is ScopeKind.GROUP and features.get("group_admission_pre_settled", False)
+    )
     selected = []
     hoisted = []
     for flag, rule in entries:
-        if not features.get(flag, True):
+        if flag == "role_state_feeling_only":
+            enabled = bool(features.get(flag, False))
+        elif flag == "state_band":
+            enabled = bool(features.get(flag, features.get("role_state", True)))
+        else:
+            enabled = bool(features.get(flag, True))
+        if not enabled:
             continue
-        selected.append(rule)
+        effective_rule = (
+            STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED
+            if (pre_settled_group and rule == STATIC_GROUP_PARTICIPATION_RULES)
+            else rule
+        )
+        selected.append(effective_rule)
         if rule != STATIC_GROUP_PARTICIPATION_RULES:
             hoisted.append(rule)
         if flag == "current_time":
@@ -247,12 +294,13 @@ def _strip_hoisted_rules(text, hoisted_rules):
     return "\n".join(lines)
 
 
-def _compact_group_participation_hint(prepared):
+def _compact_group_participation_hint(prepared, *, pre_settled_contract=False):
     """Compact dynamic admission facts paired with STATIC_GROUP_PARTICIPATION_RULES."""
     admission = prepared.get("group_admission")
     if not isinstance(admission, Mapping) or admission.get("mentioned"):
         return None
     from companion_v2.conversation.group_admission import REASONS
+    from .core_reply_decision import group_admission_settled, group_admission_settled_action
 
     reason = admission.get("reason")
     hint = {
@@ -260,6 +308,19 @@ def _compact_group_participation_hint(prepared):
         "reason": reason or "autonomous",
         "reason_label": REASONS.get(reason, "原人格自主判断参与"),
     }
+    if group_admission_settled(prepared):
+        hint["admission_settled"] = True
+        settled_action = group_admission_settled_action(prepared)
+        if settled_action:
+            hint["settled_action"] = settled_action
+    elif pre_settled_contract:
+        # Rare pre-gate failure fallback: static system prompt stayed invariant,
+        # while group.participation.choose was preserved for this turn only.
+        hint["choose_skip_fallback"] = True
+        hint["instruction"] = (
+            "本轮前置准入判断暂不可用，若不适合参与可调用 group.participation.choose(mode=skip)，"
+            "决定接话时直接写出回复。"
+        )
     if reason in ("active_follow_up", "reply_follow_up"):
         continuation = admission.get("continuation") or {}
         if continuation.get("enabled"):
@@ -450,8 +511,18 @@ def _request_has_image(request):
     return False
 
 
-def _asks_recalled_messages(text):
-    """V1's narrow natural-language query detector, without content matching."""
+def _asks_recalled_messages(text, *, turn_intent_bundle=None):
+    """V1's narrow natural-language query detector, without content matching.
+
+    When a Laya ``TurnIntentBundle`` evaluated ``host_tool_hint``, trust
+    ``recall_query`` authoritatively so unrelated mentions like "刚才谁把代码撤回了"
+    never inject QQ recall logs.
+    """
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("host_tool_hint"):
+        return bundle.host_tool_hint == "recall_query"
     compact = re.sub(r"\s+", "", str(text or "")).lower()
     if not compact or not any(token in compact for token in ("撤回", "撤了", "撤掉", "收回", "防撤回")):
         return False
@@ -474,17 +545,32 @@ def _group_participation_hint(prepared):
     if not isinstance(admission, Mapping) or admission.get("mentioned"):
         return ""
     from companion_v2.conversation.group_admission import REASONS
+    from .core_reply_decision import group_admission_settled
 
     reason = admission.get("reason")
-    hint = ("本轮没有明确 @，入站候选依据是：" + REASONS.get(reason, "原人格自主判断参与")
-            + "。候选只表示可以考虑参与，默认旁听；弱相关词不代表在叫你，近期同一成员发言也不代表仍在对你说话。"
-            "没有清楚的参与邀请、他人在交流、已有回答或近期已说够时，调用 group.participation.choose 选择 skip，"
-            "决定接话时直接写出回复，不要先调用 group.participation.choose。")
+    settled = group_admission_settled(prepared)
+    if settled:
+        hint = (
+            "本轮没有明确 @，前置判断已确认本轮准入（依据："
+            + REASONS.get(reason, "原人格自主判断参与")
+            + "），请直接自然回应当前话题，保持克制简短。"
+        )
+    else:
+        hint = ("本轮没有明确 @，入站候选依据是：" + REASONS.get(reason, "原人格自主判断参与")
+                + "。候选只表示可以考虑参与，默认旁听；弱相关词不代表在叫你，近期同一成员发言也不代表仍在对你说话。"
+                "没有清楚的参与邀请、他人在交流、已有回答或近期已说够时，调用 group.participation.choose 选择 skip，"
+                "决定接话时直接写出回复，不要先调用 group.participation.choose。")
     if reason in ("active_follow_up", "reply_follow_up"):
-        hint += ("这是机器人上一轮互动后的非点名接话候选，发言者可能是另一位群成员；请结合上一轮群聊上下文，"
-                 "判断对方是在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续聊（此时直接自然接住回复），"
-                 "还是已经自然收尾、转向与其他群友交流或单发无关内容（此时安静旁听并选择 skip）。"
-                 "时间接近、发言者相同和话题相关都不等于持续邀请；不要为了延续聊天而每句追答，也不必逐次回应礼貌收尾。")
+        if settled:
+            hint += (
+                "这是机器人上一轮互动后的非点名接续；结合上一轮群聊上下文自然接住话头，"
+                "不要为了延续聊天而每句追答或无故拉长话题。"
+            )
+        else:
+            hint += ("这是机器人上一轮互动后的非点名接话候选，发言者可能是另一位群成员；请结合上一轮群聊上下文，"
+                     "判断对方是在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续聊（此时直接自然接住回复），"
+                     "还是已经自然收尾、转向与其他群友交流或单发无关内容（此时安静旁听并选择 skip）。"
+                     "时间接近、发言者相同和话题相关都不等于持续邀请；不要为了延续聊天而每句追答，也不必逐次回应礼貌收尾。")
         continuation = admission.get("continuation") or {}
         if continuation.get("enabled"):
             used, maximum = continuation["used_turns"], continuation["max_turns"]
@@ -523,8 +609,9 @@ def inject_core_reply_perception_policy(event, request):
         policy_body = CORE_REPLY_POLICY
     effective_policy = "\n".join(filter(None, (policy_body, PRIVATE_REPLY_INSTRUCTION)))
     scope_kind = getattr(getattr(prepared.get("context"), "scope", None), "kind", None)
+    static_features = prepared.get("static_contract_features")
     static_contract, hoisted_rules, hoisted_channel = build_static_contract(
-        scope_kind, prepared.get("static_contract_features"))
+        scope_kind, static_features)
     block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(filter(None, (style, effective_policy, static_contract)))
     if block not in prompt:
         prompt = prompt.rstrip() + block
@@ -532,6 +619,11 @@ def inject_core_reply_perception_policy(event, request):
     state["_perception_policy"] = block
     state["_hoisted_static_rules"] = hoisted_rules
     state["_hoisted_channel"] = hoisted_channel
+    state["_hoisted_group_pre_settled"] = bool(
+        scope_kind is ScopeKind.GROUP
+        and isinstance(static_features, Mapping)
+        and static_features.get("group_admission_pre_settled", False)
+    )
 
 
 async def _selected_provider(native_context, event):
@@ -724,9 +816,99 @@ def _host_history_keys(request):
     return keys
 
 
+def _parse_iso_moment(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _normalize_sync_text(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = _INTERNAL_PROTOCOL_TAG_RE.sub(" ", text)
+    try:
+        from companion_v2.conversation.text_processing import strip_internal_expression_protocol
+        cleaned = strip_internal_expression_protocol(cleaned)
+    except Exception:
+        pass
+    return _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned).strip()
+
+
+def _format_contact_body(item) -> str:
+    text = item.get("text") if isinstance(item, Mapping) else None
+    cleaned = text.strip() if isinstance(text, str) else ""
+    image_count = item.get("image_count") if isinstance(item, Mapping) else None
+    if type(image_count) is int and image_count > 0:
+        marker = "[图片]" if image_count == 1 else f"[{image_count}张图片]"
+        if not cleaned:
+            return marker
+        if marker not in cleaned:
+            return f"{cleaned}\n{marker}"
+    return cleaned
+
+
 def _host_contact_entry(item):
     when = datetime.fromisoformat(item["at"]).isoformat(timespec="seconds")
-    return "assistant", f"【已送达主动消息 · {when}】\n{item['text'].strip()}"
+    return "assistant", f"【已送达主动消息 · {when}】\n{_format_contact_body(item)}"
+
+
+def _parse_synced_proactive_timestamp(text: str):
+    if not isinstance(text, str) or not text.startswith(_PROACTIVE_MARKER_PREFIX):
+        return None
+    match = _PROACTIVE_MARKER_RE.match(text)
+    return _parse_iso_moment(match.group(1)) if match else None
+
+
+def _scope_matches_native_conversation(context, cid) -> bool:
+    """Verify the private context owns this exact AstrBot cid (including :v2-role: suffix)."""
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid:
+        return False
+    conversation_id = getattr(scope, "conversation_id", None)
+    if not isinstance(conversation_id, str) or not conversation_id:
+        return False
+    base = "astrbot-conversation:" + cid
+    if conversation_id == base:
+        return True
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    role_id = getattr(role, "subject_id", None)
+    if isinstance(role_id, str) and role_id:
+        from companion_v2.execution.models import digest
+        return conversation_id == base + ":v2-role:" + digest(role_id)
+    return False
+
+
+def _host_entry_matches_timeline_item(host_entry, item) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    host_role, host_text = host_entry
+    if "sent_ref" in item:
+        entry = _host_contact_entry(item)
+        if entry == host_entry:
+            return True
+        return host_role == entry[0] and _normalize_sync_text(host_text) == _normalize_sync_text(entry[1])
+    if item.get("speaker") != host_role:
+        return False
+    item_text = item.get("text")
+    if not isinstance(item_text, str):
+        return False
+    if item_text.strip() == host_text:
+        return True
+    norm_host = _normalize_sync_text(host_text)
+    norm_item = _normalize_sync_text(item_text)
+    if not norm_host or not norm_item:
+        return False
+    if norm_host == norm_item:
+        return True
+    if host_role == "assistant" and len(norm_host) >= 6 and len(norm_item) >= 6:
+        return norm_host in norm_item or norm_item in norm_host
+    return False
 
 
 def _sync_native_contact_history(request, prepared, timeline):
@@ -734,38 +916,114 @@ def _sync_native_contact_history(request, prepared, timeline):
     eligible = set(prepared.get("native_contact_parts", ()))
     if not eligible:
         return
-    scope = prepared["context"].scope
+    context = prepared.get("context")
     conversation = getattr(request, "conversation", None)
     cid = getattr(conversation, "cid", None)
     contexts = getattr(request, "contexts", None)
-    if (scope.kind is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid
-            or scope.conversation_id != "astrbot-conversation:" + cid or not isinstance(contexts, list)):
+    if not _scope_matches_native_conversation(context, cid) or not isinstance(contexts, list):
         return
 
-    before = timeline["before_input"]
+    before = list(timeline.get("before_input", ()))
+    after = timeline.get("after_input", ())
+    current_inputs = timeline.get("current_inputs", ())
+    if isinstance(after, list) and after and isinstance(current_inputs, list) and len(current_inputs) > 1:
+        input_moments = [m for inp in current_inputs
+                         if isinstance(inp, Mapping) and (m := _parse_iso_moment(inp.get("received_at"))) is not None]
+        if input_moments:
+            latest_input_at = max(input_moments)
+            for item in after:
+                if (isinstance(item, Mapping) and "sent_ref" in item
+                        and (moment := _parse_iso_moment(item.get("at"))) is not None
+                        and moment <= latest_input_at):
+                    before.append(item)
+
     host = _host_history_keys(request)
-    last = host[-1] if host else None
+    dialogue_host = [
+        entry for entry in host
+        if not (entry[0] == "user" and entry[1] == _PROACTIVE_SESSION_START_ANCHOR)
+    ]
+    last = dialogue_host[-1] if dialogue_host else None
     latest = -1
     if last is not None:
-        latest = next((index for index in range(len(before) - 1, -1, -1)
-                       if (_host_contact_entry(before[index]) if "sent_ref" in before[index]
-                           else (before[index]["speaker"], before[index]["text"].strip())) == last), -1)
+        # Scan backwards from the tail until we match a timeline entry. Stop if
+        # we pass an unmatched user turn so older proactive contacts from before
+        # a newer user turn are never resurrected, while side-channel assistant
+        # notes (e.g. room/call logs) cannot mask the last passive reply.
+        for host_entry in reversed(dialogue_host):
+            matched_index = next(
+                (index for index in range(len(before) - 1, -1, -1)
+                 if _host_entry_matches_timeline_item(host_entry, before[index])),
+                -1,
+            )
+            if matched_index >= 0:
+                latest = matched_index
+                break
+            if host_entry[0] == "user":
+                break
+
     # A truncated history may have no common text with the native timeline.
-    # Its last update is sufficient to append receipts that are definitely newer.
-    updated_at = getattr(conversation, "updated_at", 0)
-    if last is not None and latest < 0 and (type(updated_at) not in (float, int) or updated_at <= 0):
-        return
-    cutoff = datetime.fromtimestamp(updated_at, timezone.utc) if last is not None and latest < 0 else None
+    # Use the latest trusted boundary (updated_at / synced proactive marker /
+    # last non-proactive turn) so only definitely newer receipts are appended.
+    cutoff = None
+    if last is not None and latest < 0:
+        updated_at = getattr(conversation, "updated_at", 0)
+        synced_moments = [
+            ts for role, text in dialogue_host
+            if role == "assistant" and (ts := _parse_synced_proactive_timestamp(text)) is not None
+        ]
+        last_synced_at = max(synced_moments) if synced_moments else None
+        native_moments = [
+            ts for item in before
+            if isinstance(item, Mapping) and "sent_ref" not in item
+            and (ts := _parse_iso_moment(item.get("at"))) is not None
+        ]
+        last_native_at = max(native_moments) if native_moments else None
+        if type(updated_at) in (float, int) and updated_at > 0:
+            cutoff = datetime.fromtimestamp(updated_at, timezone.utc)
+            if last_synced_at is not None:
+                cutoff = max(cutoff, last_synced_at)
+        elif last_native_at is not None or last_synced_at is not None:
+            cutoff = max(t for t in (last_native_at, last_synced_at) if t is not None)
+        else:
+            return
+
     seen = set(host)
+    seen_norm = {(role, _normalize_sync_text(text)) for role, text in host}
+    to_append = []
     for item in before[latest + 1:]:
-        if "sent_ref" not in item or (item["sent_ref"], item["part"]["sequence"]) not in eligible:
+        if not isinstance(item, Mapping) or "sent_ref" not in item:
             continue
-        if cutoff is not None and datetime.fromisoformat(item["at"]) <= cutoff:
+        part = item.get("part")
+        if not isinstance(part, Mapping) or (item["sent_ref"], part.get("sequence")) not in eligible:
+            continue
+        item_at = _parse_iso_moment(item.get("at"))
+        if item_at is None:
+            continue
+        if cutoff is not None and item_at <= cutoff:
+            continue
+        if not _format_contact_body(item):
             continue
         entry = _host_contact_entry(item)
-        if entry not in seen:
-            contexts.append({"role": entry[0], "content": entry[1]})
+        norm_entry = (entry[0], _normalize_sync_text(entry[1]))
+        if entry not in seen and norm_entry not in seen_norm:
+            to_append.append(entry)
             seen.add(entry)
+            seen_norm.add(norm_entry)
+
+    if not to_append:
+        return
+    # Gemini drops leading ModelContent (gemini_source.py:pop(0)), Anthropic
+    # rejects leading assistant turns, and AstrBot ContextTruncator drops
+    # pre-user fragments. Anchor brand-new empty conversations with one user
+    # boundary marker so the proactive assistant turn survives every provider.
+    has_dialogue = any(
+        (msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)) in ("user", "assistant")
+        for msg in contexts
+    )
+    if not has_dialogue:
+        contexts.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
+    for entry in to_append:
+        contexts.append({"role": entry[0], "content": entry[1]})
 
 
 def _compact_private_reply_context(context, request):
@@ -826,16 +1084,121 @@ def _compact_private_reply_context(context, request):
     return result
 
 
-def _confirmed_contact(material):
+def _confirmed_contact(material, *, eligible_parts=None):
     if not isinstance(material, Mapping) or material.get("kind") != "confirmed_background_message":
         return None
     content = material.get("content")
-    if (isinstance(content, dict) and content.get("owner") == "proactive.contact"
-            and isinstance(content.get("delivered_at"), str) and isinstance(content.get("text"), str)
-            and isinstance(content.get("ref"), str) and content["ref"]
-            and isinstance(content.get("part"), dict) and type(content["part"].get("sequence")) is int):
+    if not isinstance(content, dict):
+        return None
+    ref = content.get("ref")
+    part = content.get("part")
+    if not (isinstance(content.get("delivered_at"), str) and isinstance(content.get("text"), str)
+            and isinstance(ref, str) and ref
+            and isinstance(part, dict) and type(part.get("sequence")) is int):
+        return None
+    owner = content.get("owner")
+    if owner in _SYNCABLE_BACKGROUND_OWNERS:
+        return content
+    if owner is None and eligible_parts and (ref, part["sequence"]) in eligible_parts:
         return content
     return None
+
+
+def _fallback_timeline_from_contacts(contacts, now):
+    """Build a minimal chronological timeline when private_reply_context is disabled or unavailable."""
+    entries = []
+    for contact in contacts:
+        sent_at = _parse_iso_moment(contact.get("delivered_at"))
+        if sent_at is None or (now is not None and sent_at > now):
+            continue
+        body = _format_contact_body(contact)
+        if not body:
+            continue
+        entry = {
+            "speaker": "assistant",
+            "text": body,
+            "at": sent_at.isoformat(),
+            "turn_id": "contact:" + contact["ref"],
+            "sent_ref": contact["ref"],
+            "part": contact["part"],
+        }
+        if type(contact.get("image_count")) is int and contact["image_count"] > 0:
+            entry["image_count"] = contact["image_count"]
+        entries.append(entry)
+    entries.sort(key=lambda item: item["at"])
+    return {"before_input": entries, "after_input": [], "current_inputs": []}
+
+
+def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, existing_contacts, perception_values, now):
+    """Capture confirmed proactive deliveries arriving during sub-second truncation or debounce."""
+    owner = getattr(application, "background_history", None)
+    if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) is not ScopeKind.PRIVATE
+            or int(perception_values.get("sent_history_round_limit", 8) or 0) <= 0):
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+    initial_at = _parse_iso_moment(getattr(original, "at", None) or getattr(original, "received_at", None))
+    if initial_at is None or now is None:
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+    initial_cutoff = min(initial_at, now)
+    latest_input = initial_at
+    for item in prepared.get("debounced_inputs", ()) or ():
+        if isinstance(item, Mapping):
+            moment = _parse_iso_moment(item.get("received_at"))
+            if moment is not None and moment <= now and moment > latest_input:
+                latest_input = moment
+    effective_cutoff = min(latest_input, now)
+    if latest_input.microsecond == 0 and effective_cutoff < now:
+        effective_cutoff = min(latest_input + timedelta(microseconds=999999), now)
+    if effective_cutoff <= initial_cutoff:
+        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+
+    from companion_v2.conversation.perception_settings import sent_history_options
+    from companion_v2.sources.dependencies import validation_batch
+
+    snapshot = owner.capture(turn_ctx, effective_cutoff, action="conversation.reply",
+                             **sent_history_options(perception_values, effective_cutoff))
+    runtime = getattr(application, "runtime", None)
+    with validation_batch(runtime, now):
+        items = owner.read(snapshot, turn_ctx, now, action="conversation.reply", round_metadata=True)
+    contacts = list(existing_contacts)
+    eligible = set(prepared.get("native_contact_parts", ()))
+    seen_keys = {
+        (c.get("delivered_at"), c.get("text", ""), c.get("part", {}).get("sequence"))
+        for c in contacts
+    }
+    round_refs = {}
+    next_index = len({c.get("ref") for c in contacts if isinstance(c.get("ref"), str)}) + 1
+    extra_parts = list(prepared.get("native_contact_parts", ()))
+    for item in items:
+        if item.get("owner") not in _SYNCABLE_BACKGROUND_OWNERS:
+            continue
+        part = item.get("_history_part")
+        if not isinstance(part, dict) or type(part.get("sequence")) is not int:
+            continue
+        key = (item.get("delivered_at"), item.get("text", ""), part["sequence"])
+        if key in seen_keys:
+            continue
+        round_key = item.get("_history_round") or f"catchup:{key}"
+        ref = round_refs.get(round_key)
+        if ref is None:
+            ref = f"sent_catchup_{next_index}"
+            next_index += 1
+            round_refs[round_key] = ref
+        visible = {k: v for k, v in item.items() if not k.startswith("_")}
+        image_count = item.get("_history_image_count")
+        if type(image_count) is int and image_count > 0:
+            visible["image_count"] = image_count
+        visible["ref"] = ref
+        visible["part"] = part
+        contacts.append(visible)
+        seen_keys.add(key)
+        if item.get("_history_same_window"):
+            pair = (ref, part["sequence"])
+            if pair not in eligible:
+                eligible.add(pair)
+                extra_parts.append(pair)
+    if isinstance(prepared, dict) and len(extra_parts) != len(prepared.get("native_contact_parts", ())):
+        prepared["native_contact_parts"] = tuple(extra_parts)
+    return tuple(contacts), eligible
 
 
 def request_has_host_kb_results(request) -> bool:
@@ -857,6 +1220,7 @@ def _structured_background(prepared, turn_context, private_context=None, *,
     prefix = base.strip()
     if not current.startswith(prefix):
         return _strip_hoisted_rules(current, hoisted_rules) if hoisted_rules else current
+    eligible_parts = set(prepared.get("native_contact_parts", ()))
     timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"])
                       for group in ("before_input", "after_input")
                       for entry in (private_context or {}).get(group, ()) if "sent_ref" in entry}
@@ -867,6 +1231,21 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             # STATIC_GROUP_PARTICIPATION_RULES is already in cached system_prompt;
             # keep only the compact per-turn JSON facts in <companion_v2_context>.
             section.pop("instruction", None)
+        elif section.get("title") == "群聊参与参考" and isinstance(section.get("instruction"), str):
+            from .core_reply_decision import group_admission_settled
+            if group_admission_settled(prepared):
+                from companion_v2.conversation.participation import INSTRUCTION as PARTICIPATION_INSTRUCTION
+                cleaned = _strip_hoisted_rules(section["instruction"], (PARTICIPATION_INSTRUCTION, *hoisted_rules))
+                if cleaned:
+                    section["instruction"] = cleaned
+                else:
+                    section.pop("instruction", None)
+            elif hoisted_rules:
+                remaining = _strip_hoisted_rules(section["instruction"], hoisted_rules)
+                if remaining:
+                    section["instruction"] = remaining
+                else:
+                    section.pop("instruction", None)
         elif hoisted_rules:
             if isinstance(section.get("instruction"), str):
                 remaining = _strip_hoisted_rules(section["instruction"], hoisted_rules)
@@ -884,10 +1263,11 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             if (skip_official_kb and isinstance(material, Mapping)
                     and str(material.get("kind") or "").startswith(_OFFICIAL_KB_MATERIAL_PREFIX)):
                 continue
-            content = _confirmed_contact(material) if timeline_parts else None
+            content = (_confirmed_contact(material, eligible_parts=eligible_parts)
+                       if timeline_parts else None)
             if content is not None and (content["ref"], content["part"]["sequence"]) in timeline_parts:
                 reduced = dict(content, text_in_private_reply_context=True)
-                del reduced["text"]
+                reduced.pop("text", None)
                 material = dict(material, content=reduced)
             materials.append(material)
         if materials:
@@ -962,18 +1342,32 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     details = {}
     original = prepared.get("native_input")
     if application is not None:
+        eligible_parts = set(prepared.get("native_contact_parts", ()))
+        contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
+                         for material in block.get("materials", ())
+                         if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None)
+        synced = False
+        now = None
         try:
             from companion_v2.conversation.perception_settings import (
                 private_reply_context_options, read_perception_values,
             )
             from companion_v2.conversation.private_reply_context import capture_private_reply_context
-            contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
-                             for material in block.get("materials", ())
-                             if (contact := _confirmed_contact(material)) is not None)
             now = application.tasks.now()
             turn_ctx = prepared.get("context")
+            perception_values = read_perception_values(application, turn_ctx, now)
+            try:
+                contacts, eligible_parts = await asyncio.to_thread(
+                    _catchup_confirmed_contacts,
+                    application, turn_ctx, original, prepared, contacts, perception_values, now,
+                )
+            except Exception as catchup_error:
+                logger.warning(
+                    "[CompanionV2] 主动消息补采降级 error_type=%s",
+                    type(catchup_error).__name__,
+                )
             reply_budget = private_reply_context_options(
-                read_perception_values(application, turn_ctx, now),
+                perception_values,
                 non_default_only=True,
             )
             private_context = await asyncio.to_thread(
@@ -982,10 +1376,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
                 _sync_native_contact_history(request, prepared, private_context)
+                synced = True
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)
-        except Exception:
+        except Exception as error:
             # Optional chronological evidence must not block the ordinary reply.
-            pass
+            logger.warning(
+                "[CompanionV2] 私聊时序上下文准备降级 error_type=%s",
+                type(error).__name__,
+            )
+        if not synced and contacts and eligible_parts:
+            try:
+                _sync_native_contact_history(
+                    request, prepared, _fallback_timeline_from_contacts(contacts, now),
+                )
+            except Exception as sync_error:
+                logger.warning(
+                    "[CompanionV2] 主动消息历史补齐降级 error_type=%s",
+                    type(sync_error).__name__,
+                )
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
     restore_bare_mention_prompt(request, prepared)
@@ -1003,7 +1411,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         )
     prompt_text = getattr(request, "prompt", None)
     query_text = original_text if isinstance(original_text, str) and original_text.strip() else prompt_text
-    if application is not None and _asks_recalled_messages(query_text):
+    if application is not None and _asks_recalled_messages(
+            query_text, turn_intent_bundle=prepared.get("laya_turn_bundle")):
         context = prepared.get("context")
         if context is not None:
             try:
@@ -1059,8 +1468,14 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             hoisted_channel=hoisted_channel)
         if background:
             details["companion_background"] = background
-    participation_hint = (_compact_group_participation_hint(prepared) if hoisted_channel == "group"
-                          else _group_participation_hint(prepared))
+    participation_hint = (
+        _compact_group_participation_hint(
+            prepared,
+            pre_settled_contract=bool(state.get("_hoisted_group_pre_settled")),
+        )
+        if hoisted_channel == "group"
+        else _group_participation_hint(prepared)
+    )
     if participation_hint:
         details["group_participation_hint"] = participation_hint
 
@@ -1530,4 +1945,132 @@ def rewrite_core_reply_video_state(request):
         target["text"] = text
     else:
         target.text = text
+    return True
+
+
+def _provider_supports_image(provider) -> bool:
+    """Return True when the foreground provider is present and compatible with image input."""
+    config = getattr(provider, "provider_config", None)
+    modalities = config.get("modalities") if isinstance(config, Mapping) else None
+    return isinstance(modalities, (list, tuple)) and "image" in modalities
+
+
+def _message_has_live_capture_part(content) -> bool:
+    if not isinstance(content, (list, tuple)):
+        return False
+    for part in content:
+        nested = part.get("image_url") if isinstance(part, Mapping) else getattr(part, "image_url", None)
+        part_id = nested.get("id") if isinstance(nested, Mapping) else getattr(nested, "id", None)
+        if part_id == DESKTOP_LIVE_CAPTURE_PART_ID:
+            return True
+    return False
+
+
+async def attach_desktop_live_capture_on_agent_begin(
+    event,
+    run_context,
+    *,
+    native_context=None,
+    application=None,
+    at=None,
+) -> bool:
+    """Attach one ephemeral live desktop JPEG onto the final user message at agent_begin.
+
+    Runs AFTER AstrBot's ``prepare_request_images`` (preventing ``data/temp`` JPEG leaks
+    and user-image renumbering) and marks both framing text and ``ImageURLPart`` as
+    temporary (``_no_save=True``) so ``dump_messages_with_checkpoints`` never persists
+    desktop screenshots into conversation history.
+    """
+    if application is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    prepared = state.get("prepared") if isinstance(state, dict) else None
+    if not isinstance(prepared, Mapping):
+        return False
+    context = prepared.get("context")
+    if context is None:
+        return False
+    messages = getattr(run_context, "messages", None)
+    if not isinstance(messages, list) or not messages:
+        return False
+
+    settings = await asyncio.to_thread(desktop_live_capture_window_settings, application, context)
+    if settings is None:
+        return False
+
+    provider = await _selected_provider(native_context, event)
+    if not _provider_supports_image(provider):
+        return False
+
+    observer = screen_observer_for(application)
+    if observer is None or not callable(getattr(observer, "capture_for_reply", None)):
+        return False
+
+    user_message = None
+    for message in reversed(messages):
+        role = message.get("role") if isinstance(message, Mapping) else getattr(message, "role", None)
+        if role == "user":
+            user_message = message
+            break
+    if user_message is None:
+        return False
+
+    content = user_message.get("content") if isinstance(user_message, Mapping) else getattr(user_message, "content", None)
+    if _message_has_live_capture_part(content):
+        return False
+
+    if isinstance(at, datetime):
+        current_at = at
+    else:
+        tasks = getattr(application, "tasks", None)
+        now_fn = getattr(tasks, "now", None) if tasks is not None else None
+        current_at = now_fn() if callable(now_fn) else datetime.now(timezone.utc)
+
+    capture = await observer.capture_for_reply(
+        context.scope,
+        at=current_at,
+        cooldown_seconds=settings["reply_auto_capture_cooldown_seconds"],
+    )
+    if capture is None:
+        return False
+    # Authorization or the host connection can change while the collector runs.
+    if await asyncio.to_thread(desktop_live_capture_window_settings, application, context) is None:
+        return False
+    if getter(CORE_REPLY_CONTEXT_EXTRA) is not state or state.get("prepared") is not prepared:
+        return False
+    assert_core_reply_connection(event)
+
+    from astrbot.core.agent.message import ImageURLPart, TextPart
+
+    presence = capture.presence
+    frame_text = format_live_capture_frame_text(
+        captured_at=capture.captured_at,
+        device_id=capture.device_id,
+        surface=capture.surface,
+        state=getattr(presence, "state", None) if presence is not None else None,
+        app_category=getattr(presence, "app_category", None) if presence is not None else None,
+        app_name=getattr(presence, "app_name", None) if presence is not None else None,
+    )
+    text_part = TextPart(text=frame_text).mark_as_temp()
+    image_part = ImageURLPart(
+        image_url=ImageURLPart.ImageURL(url=capture.data_url, id=DESKTOP_LIVE_CAPTURE_PART_ID)
+    ).mark_as_temp()
+
+    if isinstance(content, list):
+        content.extend((text_part, image_part))
+    elif isinstance(content, str):
+        updated = [TextPart(text=content), text_part, image_part] if content else [text_part, image_part]
+        if isinstance(user_message, dict):
+            user_message["content"] = updated
+        else:
+            user_message.content = updated
+    elif content is None:
+        updated = [text_part, image_part]
+        if isinstance(user_message, dict):
+            user_message["content"] = updated
+        else:
+            user_message.content = updated
+    else:
+        return False
     return True

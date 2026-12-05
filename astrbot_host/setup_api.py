@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import time as _time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from astrbot.api.web import request
 
 from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
+from companion_v2.adapters.astrbot.native import native_client_connected, safe_platform_client
 from companion_v2.adapters.astrbot.provider import (
     PROBE_OUTPUT_TOKENS,
     looks_like_text_provider,
 )
 from companion_v2.adapters.astrbot.provider_transport import extract_error_status_code
-from companion_v2.execution.models import TERMINAL, TaskError, require
+from companion_v2.execution.models import TERMINAL, TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from companion_v2.proactive.configuration import PURPOSES
 from companion_v2.proactive.diagnostic_models import DiagnosticSourceError
 from companion_v2.proactive.management import ContactManagement
@@ -34,10 +37,11 @@ from .bootstrap_provider import (active_chat_provider_info, provider_capabilitie
                                  text_provider_predicate)
 from .identity_derivation import derive_bot_id, derive_role_id, normalize_persona_id
 from .management_identity import dashboard_operator
+from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 from .page_api import read_user_hint_preferences
 from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
-from .setup_state import SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
+from .setup_state import InvalidSetupProgress, SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
 from .display_names import display_names
 
 
@@ -52,6 +56,9 @@ VISION_SETUP_TASKS = (
     "screen.interpretation",
     "conversation.image_review",
 )
+INSTALLATION_SETUP_CONFIG_SECTIONS = frozenset({"proactive.contact"})
+_SETUP_CONFIG_ACTION: ContextVar[str | None] = ContextVar("_setup_config_action", default=None)
+_SETUP_CONTEXT_DIAGNOSIS: ContextVar[dict | None] = ContextVar("_setup_context_diagnosis", default=None)
 logger = logging.getLogger(__name__)
 
 ROUTE_REJECTION_LABELS = {
@@ -136,6 +143,8 @@ PROACTIVE_TEST_SUGGESTIONS = {
     "setup_core_window_ambiguous": "检查已配置私聊目标的核心用户身份；主动测试只会发送到唯一且当前有效的核心管理员私聊窗口。",
     "host_persona_binding_changed": "绑定已按当前窗口自动修复；若反复出现，请在「开始使用」重新确认管理员私聊窗口。",
     "host_account_unavailable": "在 AstrBot 的账号设置里确认该 Bot 已登录并在线，然后重新测试；错误详情里带着具体的平台与账号。",
+    "host_account_offline": "当前账号尚未在线连接 AstrBot。请先确认微信/QQ 适配器已登录在线，再重试需要私聊上下文的操作。",
+    "host_context_unavailable": "当前角色尚未解析到私聊会话上下文。请先确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。",
     "host_platform_unavailable": "确认 AstrBot 里仍存在这条平台实例；改名或重建平台后，回「账号与会话」重新核对映射。",
     "host_persona_window_unbound": "打开「账号与会话」，在角色映射里给这个私聊窗口补上它现在使用的人格；或在 AstrBot 里把该会话的人格改回已映射的那个，保存后重新测试。",
     "host_persona_unmapped": "这台 Bot 还没有任何人格映射；先在「账号与会话」把角色人格绑定到当前 Bot，再重新测试。",
@@ -294,7 +303,10 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
 # yet: these codes mean "this Bot is not connected right now", which the host's
 # own start loop keeps retrying, so the setup step reports a deferral instead of
 # a failure. Every other code is a configuration problem the operator must fix.
-INIT_DEFERRED_CODES = frozenset(("host_account_unavailable", "host_platform_unavailable"))
+INIT_DEFERRED_CODES = frozenset((
+    "host_account_unavailable", "host_platform_unavailable",
+    "host_context_unavailable", "host_native_session_unavailable",
+))
 
 
 def deferred_initialization(failure):
@@ -308,8 +320,10 @@ def deferred_initialization(failure):
     code = getattr(failure, "code", None)
     if code not in INIT_DEFERRED_CODES:
         return None
-    return {"prepared": False, "init_deferred": True, "init_code": code,
-            "init_reason": getattr(failure, "reason", "") or ""}
+    reason = getattr(failure, "reason", "") or ""
+    if code in ("host_context_unavailable", "host_native_session_unavailable"):
+        reason = "请确认 Bot 在线，并从已绑定的管理员账号给它发一条私聊消息，再回来初始化。"
+    return {"prepared": False, "init_deferred": True, "init_code": code, "init_reason": reason}
 
 
 def _fail_stage(stages, stage):
@@ -358,7 +372,7 @@ class SetupWebAPI:
         from .configuration_api import ConfigurationWebAPI
         self.settings = ConfigurationWebAPI(controller,
             allowed_sections=("proactive.contact", "life", "group_participation"),
-            setup_context=self._setup_context)
+            setup_context=self._setup_config_context)
         from .diagnostic_recipient import DiagnosticRecipientStore
         self.diagnostic_recipient = DiagnosticRecipientStore(controller.data_root)
         self._test_lock = asyncio.Lock()
@@ -385,6 +399,7 @@ class SetupWebAPI:
     def routes(self):
         return [
             (PREFIX + "/status", self.status, ["GET"], "Read persistent Companion V2 setup progress"),
+            (PREFIX + "/progress/reset", self.reset_progress, ["POST"], "Back up invalid setup progress and restart onboarding"),
             (PREFIX + "/health", self.health, ["GET"], "Run a zero-side-effect onboarding readiness health check"),
             (PREFIX + "/upgrade", self.prepare_upgrade, ["POST"], "Confirm existing legacy account and persona mappings"),
             (PREFIX + "/targets", self.api_targets, ["GET"], "Read connected OneBot accounts and native personas"),
@@ -398,8 +413,8 @@ class SetupWebAPI:
             (PREFIX + "/profile", self.profile, ["GET"], "Read setup-role profile and relationship cards"),
             (PREFIX + "/profile-draft", self.profile_draft, ["POST"], "Draft role canon or relationship card from the current persona"),
             (PREFIX + "/profile/save", self.save_profile, ["POST"], "Save reviewed setup profile fields"),
-            (PREFIX + "/config", self.settings.status, ["GET"], "Read settings for the confirmed setup window"),
-            (PREFIX + "/config/configure", self.settings.configure, ["POST"], "Save settings for the confirmed setup window"),
+            (PREFIX + "/config", self.config_status, ["GET"], "Read settings for the confirmed setup window"),
+            (PREFIX + "/config/configure", self.config_configure, ["POST"], "Save settings for the confirmed setup window"),
             (PREFIX + "/host/start", self.reconnect_host, ["POST"], "Reconnect a completed Companion V2 setup"),
             (PREFIX + "/prepare", self.prepare, ["POST"], "Prepare the confirmed Companion V2 profile"),
             (PREFIX + "/complete", self.complete, ["POST"], "Record a completed Companion V2 setup section"),
@@ -448,8 +463,8 @@ class SetupWebAPI:
         return outcome_response(result)
 
     @staticmethod
-    def _error(code: str, reason: str):
-        return SetupWebAPI._response(Outcome.failed(code, reason))
+    def _error(code: str, reason: str, *, details: dict | None = None):
+        return SetupWebAPI._response(Outcome.failed(code, reason, details=details))
 
     def _binding(self) -> dict:
         getter = getattr(self.controller, "binding_state", None)
@@ -506,10 +521,10 @@ class SetupWebAPI:
             dismissed = bool(hints.get("memoryCompanion", False))
         return {**summary, "hint_dismissed": dismissed}
 
-    def _configured_fallback_provider_id(self) -> str:
+    def _configured_fallbacks(self):
         config = getattr(self.controller, "config", {})
         section = config.get("model", {}) if isinstance(config, dict) else {}
-        return str(section.get("fallback_provider_id", "")) if isinstance(section, dict) else ""
+        return configured_fallback_ids(section) if isinstance(section, dict) else ()
 
     def _status_document(self, *, username: str = "") -> dict:
         state = self.progress.read()
@@ -530,6 +545,7 @@ class SetupWebAPI:
         selected_entry = next((item for item in catalog if item["id"] == active_provider_id), None)
         vision_providers = [item for item in catalog if "image" in (item.get("capabilities") or ())]
         primary_supports_vision = bool(selected_entry and "image" in (selected_entry.get("capabilities") or ()))
+        backups = self._configured_fallbacks()
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -545,7 +561,9 @@ class SetupWebAPI:
                 "binding": binding, "binding_confirmed": confirmed, "prepared": prepared,
                 "completed": completed, "skipped": skipped,
                 "model": {"provider_id": active_provider_id,
-                          "fallback_provider_id": self._configured_fallback_provider_id(),
+                          "configured_provider_id": self._configured_provider_id(),
+                          "fallback_provider_id": next(iter(backups), ""),
+                          "fallback_provider_ids": list(backups),
                           "provider_source": (selection.source if selection_id and selection is not None
                                               else "unavailable"),
                           "providers": catalog,
@@ -559,31 +577,18 @@ class SetupWebAPI:
                 "settings_error": getattr(getattr(self.controller, "settings_error", None), "code", None),
                 "host": status}
 
-    @staticmethod
-    def _call_progress_sync(fn, *args, **kwargs):
-        # Retry transient Windows file-sharing errors when concurrent readers
-        # inspect setup_state.json during atomic replacement.
-        for attempt in range(6):
-            try:
-                return fn(*args, **kwargs)
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                _time.sleep(0.01 * (attempt + 1))
-
     async def _test_progress(self, username: str) -> dict:
-        saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+        saved = await asyncio.to_thread(self.progress.read)
         receipt = saved["proactive_test"]
         if (receipt and receipt["state"] == "started"
                 and (self._test_task is None or self._test_task.done())):
             async with self._test_lock:
-                saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+                saved = await asyncio.to_thread(self.progress.read)
                 receipt = saved["proactive_test"]
                 if (receipt and receipt["state"] == "started"
                         and (self._test_task is None or self._test_task.done())):
                     await self._restore_test_contact_permission(username, receipt["attempt_id"])
                     saved = await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.finish_proactive_test,
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
@@ -597,7 +602,7 @@ class SetupWebAPI:
             return self._response(Outcome.success({"proactive_test": saved["proactive_test"],
                                                    "ready": saved["ready"]}))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_progress_unavailable", "the existing test receipt could not be read")
 
@@ -623,11 +628,63 @@ class SetupWebAPI:
             self._admin()
             return self._response(Outcome.success(document))
         except TaskError as error:
+            return self._error(error.code, str(error), details=error.details or None)
+        except InvalidSetupProgress as error:
             return self._error(error.code, str(error))
         except (ValueError, OSError, UnicodeError) as error:
             logger.warning("[CompanionV2] 设置进度读取失败 error_type=%s detail=%s",
                            type(error).__name__, str(error)[:200])
             return self._error("setup_progress_unavailable", "the saved setup progress cannot be read")
+
+    async def config_status(self):
+        action_token = _SETUP_CONFIG_ACTION.set("status")
+        diag_token = _SETUP_CONTEXT_DIAGNOSIS.set(None)
+        try:
+            response = await self.settings.status()
+            diagnosis = _SETUP_CONTEXT_DIAGNOSIS.get()
+            if (isinstance(response, dict) and response.get("status") == "error"
+                    and isinstance(diagnosis, dict) and diagnosis):
+                data = response.get("data")
+                if isinstance(data, dict):
+                    for key, value in diagnosis.items():
+                        data.setdefault(key, value)
+            return response
+        finally:
+            _SETUP_CONFIG_ACTION.reset(action_token)
+            _SETUP_CONTEXT_DIAGNOSIS.reset(diag_token)
+
+    async def config_configure(self):
+        action_token = _SETUP_CONFIG_ACTION.set("configure")
+        diag_token = _SETUP_CONTEXT_DIAGNOSIS.set(None)
+        try:
+            response = await self.settings.configure()
+            diagnosis = _SETUP_CONTEXT_DIAGNOSIS.get()
+            if (isinstance(response, dict) and response.get("status") == "error"
+                    and isinstance(diagnosis, dict) and diagnosis):
+                data = response.get("data")
+                if isinstance(data, dict):
+                    for key, value in diagnosis.items():
+                        data.setdefault(key, value)
+            return response
+        finally:
+            _SETUP_CONFIG_ACTION.reset(action_token)
+            _SETUP_CONTEXT_DIAGNOSIS.reset(diag_token)
+
+    async def reset_progress(self):
+        try:
+            self._admin()
+            data = await self._body({"confirm"})
+            if data["confirm"] is not True:
+                raise TaskError("setup_progress_reset_confirmation_required", "confirm resetting invalid setup progress")
+            async with self._test_lock:
+                if self._test_task is not None and not self._test_task.done():
+                    raise TaskError("setup_progress_reset_test_running", "wait for the current proactive test to finish")
+                backup = await asyncio.to_thread(self.progress.reset_invalid)
+            return self._response(Outcome.success({"reset": backup is not None, "backup": backup}))
+        except TaskError as error:
+            return self._error(error.code, str(error))
+        except (ValueError, OSError):
+            return self._error("setup_progress_reset_failed", "the saved setup progress could not be backed up and reset")
 
     async def prepare_upgrade(self):
         try:
@@ -971,7 +1028,7 @@ class SetupWebAPI:
         if not vision_provider_id:
             return []
         try:
-            session, context, _instruction = await self._setup_context()
+            session, context, _instruction = await self._setup_context(allow_system_fallback=True)
         except TaskError:
             return []
 
@@ -1031,26 +1088,20 @@ class SetupWebAPI:
         try:
             username = self._admin()
             raw = await request.body()
-            if len(raw) > 4096:
+            if len(raw) > 32768:
                 raise ValueError("request is too large")
             data = json.loads(raw.decode("utf-8"))
-            has_fallback = isinstance(data, dict) and "fallback_provider_id" in data
             has_vision = isinstance(data, dict) and "vision_provider_id" in data
             complete_step = bool(data.get("complete_step", False)) if isinstance(data, dict) else False
             if (type(data) is not dict or "provider_id" not in data
-                    or set(data) - {"provider_id", "fallback_provider_id", "vision_provider_id", "complete_step"}
+                    or set(data) - {"provider_id", "fallback_provider_id", "fallback_provider_ids",
+                                    "vision_provider_id", "complete_step"}
                     or ("complete_step" in data and type(data["complete_step"]) is not bool)):
                 raise ValueError("invalid model fields")
             provider_id = data["provider_id"]
-            if type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 512:
+            if type(provider_id) is not str or len(provider_id.strip()) > 512:
                 raise ValueError("invalid provider")
             provider_id = provider_id.strip()
-            fallback_provider_id = None
-            if has_fallback:
-                raw_fallback = data["fallback_provider_id"]
-                if type(raw_fallback) is not str or len(raw_fallback.strip()) > 512:
-                    raise ValueError("invalid fallback provider")
-                fallback_provider_id = raw_fallback.strip()
             vision_provider_id = ""
             if has_vision:
                 raw_vision = data["vision_provider_id"]
@@ -1068,23 +1119,24 @@ class SetupWebAPI:
                 status = self._status_document(username=username)
                 if not status["binding_confirmed"]:
                     raise TaskError("setup_step_order_invalid", "confirm the core administrator window before choosing a model")
-                if fallback_provider_id == provider_id:
-                    raise TaskError("model_fallback_duplicate",
-                                    "fallback model provider must differ from the primary provider")
                 available = {item["id"] for item in status["model"]["providers"]}
-                provider = self.controller.context.get_provider_by_id(provider_id)
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
-                if (provider_id not in available or expected_type is None
-                        or not supported_text_provider(provider, expected_type)):
-                    raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
-                if fallback_provider_id:
-                    fallback_provider = self.controller.context.get_provider_by_id(fallback_provider_id)
-                    if (fallback_provider_id not in available
-                            or not supported_text_provider(fallback_provider, expected_type)):
-                        raise TaskError("host_provider_unavailable",
-                                        "choose a loaded AstrBot text provider for the fallback model")
+                context = getattr(self.controller, "context", None)
+                effective_auto_id = ""
+                if provider_id:
+                    provider = context.get_provider_by_id(provider_id) if context is not None else None
+                    if (provider_id not in available or expected_type is None
+                            or not supported_text_provider(provider, expected_type)):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                else:
+                    auto_selection = (resolve_bootstrap_provider(context, expected_type, "")
+                                      if context is not None and expected_type is not None else None)
+                    if (auto_selection is None or auto_selection.source != "auto"
+                            or not auto_selection.provider_id or auto_selection.provider_id not in available):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                    effective_auto_id = auto_selection.provider_id
                 if vision_provider_id:
-                    vision_provider = self.controller.context.get_provider_by_id(vision_provider_id)
+                    vision_provider = context.get_provider_by_id(vision_provider_id) if context is not None else None
                     if (vision_provider_id not in available
                             or not supported_text_provider(vision_provider, expected_type)):
                         raise TaskError("host_provider_unavailable",
@@ -1099,17 +1151,29 @@ class SetupWebAPI:
                 model_settings = candidate.setdefault("model", {})
                 if type(model_settings) is not dict:
                     raise TaskError("setup_config_invalid", "the plugin model settings have an invalid shape")
+                try:
+                    requested = requested_fallback_ids(data, model_settings)
+                except ValueError as error:
+                    raise TaskError("setup_model_invalid", "choose valid ordered fallback providers") from error
+                if "fallback_provider_id" in data and provider_id and provider_id in requested:
+                    raise TaskError("model_fallback_duplicate",
+                                    "fallback model provider must differ from the primary provider")
+                effective_primary = provider_id or effective_auto_id
+                backups = tuple(item for item in requested if item != effective_primary)
+                saved = configured_fallback_ids(model_settings)
+                for item in backups:
+                    if item not in saved and (item not in available or not supported_text_provider(
+                            context.get_provider_by_id(item) if context is not None else None, expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
-                if type(profiles) is list:
+                if provider_id and type(profiles) is list:
                     model_settings["additional_providers"] = [
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
                     ]
-                if fallback_provider_id is not None:
-                    model_settings["fallback_provider_id"] = fallback_provider_id
-                elif model_settings.get("fallback_provider_id") == provider_id:
-                    model_settings["fallback_provider_id"] = ""
+                write_fallback_ids(model_settings, backups)
                 stage_box[0] = "config_persistence"
                 save(candidate)
                 stage_box[0] = "settings_refresh"
@@ -1267,6 +1331,9 @@ class SetupWebAPI:
             if need_init:
                 result = await self.controller.initialize_profile()
                 if result.failure is not None:
+                    deferred = deferred_initialization(result.failure) if step == "model" else None
+                    if deferred is not None:
+                        return self._response(Outcome.success(deferred))
                     raise TaskError(result.failure.code, result.failure.reason)
             state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
             return self._response(Outcome.success({"completed": state["completed"],
@@ -1655,7 +1722,113 @@ class SetupWebAPI:
         logger.info("[CompanionV2] 管理员私聊绑定已按当前窗口人格自动修复 target=%s", target.target_id)
         return True
 
-    async def _setup_context_with_target(self):
+    def _diagnose_context_unavailable(self, target, error: TaskError) -> dict:
+        """Distinguish account_offline vs no_message_yet when private context is missing."""
+        platform = None
+        client = None
+        has_client_getter = False
+        connected = False
+        ctx = getattr(self.controller, "context", None)
+        if target is not None and ctx is not None and callable(getattr(ctx, "get_platform_inst", None)):
+            try:
+                platform = ctx.get_platform_inst(target.platform_id)
+            except Exception:
+                platform = None
+            if platform is not None:
+                client, has_client_getter = safe_platform_client(platform)
+                connected = native_client_connected(platform, target.account_id, client)
+        adapter_missing_client = platform is not None and not has_client_getter
+        if error.code in ("host_account_offline", "host_platform_unavailable") or not connected:
+            sub_reason = "account_offline"
+            if adapter_missing_client:
+                hint = (
+                    "当前平台适配器未提供标准 get_client() 连接接口或尚未就绪；"
+                    "请确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。"
+                )
+            else:
+                hint = "请先确认微信/QQ 适配器已登录在线，并给机器人发送任意一条私聊消息以建立会话。"
+        else:
+            sub_reason = "no_message_yet"
+            hint = "账号已在线，但尚未建立私聊会话上下文；请先给机器人发送任意一条私聊消息以建立会话。"
+        return {
+            "sub_reason": sub_reason,
+            "adapter_missing_client": adapter_missing_client,
+            "hint": hint,
+        }
+
+    def _synthetic_system_context(self, session, binding: dict, target=None):
+        """Build a ScopeKind.SYSTEM management context for installation/role setup reads and writes."""
+        runtime = getattr(self.controller, "runtime", None) or getattr(
+            getattr(session, "application", None), "runtime", None
+        )
+        if runtime is None:
+            raise TaskError("staging_not_initialized", "initialize the selected V2 role first")
+        installation_id = runtime.installation_id
+        bot_id = getattr(target, "bot_id", None) or (binding.get("bot_id") if isinstance(binding, dict) else None)
+        role_id = (binding.get("role_id") if isinstance(binding, dict) else None) or ""
+        if not role_id and target is not None:
+            settings = getattr(self.controller, "settings", None)
+            for persona in getattr(settings, "personas", ()) or ():
+                if persona.bot_id == target.bot_id:
+                    role_id = self._canonical_role(persona.role_id)
+                    break
+        if role_id:
+            role_id = self._canonical_role(role_id)
+        scope = ScopeRef(installation_id, "companion", ScopeKind.SYSTEM, "page.management", bot_id=bot_id)
+        role_binding = None
+        if role_id:
+            role_ref = SubjectRef(installation_id, SubjectKind.BOT, role_id)
+            role_binding = SimpleNamespace(role=role_ref, revision=0)
+        return SimpleNamespace(
+            scope=scope,
+            role_binding=role_binding,
+            key=digest(["setup-system-context.v1", scope.document(), role_id]),
+        )
+
+    @staticmethod
+    def _active_web_request():
+        """Return the active request proxy from setup_api or configuration_api, or None."""
+        from . import configuration_api as _cfg_api
+        for candidate in (request, getattr(_cfg_api, "request", None)):
+            if candidate is None:
+                continue
+            try:
+                _ = candidate.query
+            except RuntimeError:
+                continue
+            return candidate
+        return None
+
+    async def _setup_config_allows_system_fallback(self) -> bool:
+        """Return True when the current /setup/config request targets INSTALLATION-layer settings."""
+        action = _SETUP_CONFIG_ACTION.get()
+        active_req = self._active_web_request()
+        query = (getattr(active_req, "query", None) or {}) if active_req is not None else {}
+        if action == "status" or (action is None and query.get("sections")):
+            raw_sections = query.get("sections", "") or ""
+            if not raw_sections:
+                return True
+            wanted = [part.strip() for part in raw_sections.split(",") if part.strip()]
+            return any(name in INSTALLATION_SETUP_CONFIG_SECTIONS for name in wanted)
+        if action == "configure" or action is None:
+            body_fn = getattr(active_req, "body", None) if active_req is not None else None
+            if callable(body_fn):
+                try:
+                    raw = await body_fn()
+                except Exception:
+                    raw = b""
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        return False
+                    if isinstance(parsed, dict) and "section" in parsed:
+                        return parsed["section"] in INSTALLATION_SETUP_CONFIG_SECTIONS
+                    return False
+        # Default GET without explicit sections query includes installation-layer proactive.contact.
+        return action != "configure"
+
+    async def _setup_context_with_target(self, *, allow_system_fallback: bool = False):
         binding = await asyncio.to_thread(self._binding)
         if not binding.get("bound") or binding.get("pending"):
             code = binding.get("error") if type(binding.get("error")) is str else None
@@ -1680,7 +1853,20 @@ class SetupWebAPI:
             if (target.platform_id, target.account_id, target.participant_id) != (
                     binding.get("platform_id"), binding.get("account_id"), binding.get("participant_id")):
                 raise TaskError("setup_binding_confirmation_required", "the confirmed administrator private window changed")
-            context, instruction = await session.synchronize(target)
+            try:
+                context, instruction = await session.synchronize(target)
+            except TaskError as error:
+                if error.code in ("host_context_unavailable", "host_account_offline", "host_platform_unavailable"):
+                    diagnosis = self._diagnose_context_unavailable(target, error)
+                    if allow_system_fallback:
+                        logger.info(
+                            "[CompanionV2] 引导安装/角色级配置降级使用 ScopeKind.SYSTEM 上下文 code=%s sub_reason=%s",
+                            error.code, diagnosis["sub_reason"],
+                        )
+                        return session, self._synthetic_system_context(session, binding, target), "", target
+                    _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
+                    raise TaskError(error.code, str(error), details=diagnosis) from error
+                raise
             current = await asyncio.to_thread(self._binding)
             if (not current.get("bound") or current.get("pending")
                     or (target.platform_id, target.account_id, target.participant_id) != (
@@ -1701,9 +1887,21 @@ class SetupWebAPI:
             instruction = await session.bridge.verify_role(context.scope, context.role_binding)
             return session, context, instruction, None
 
-    async def _setup_context(self):
-        session, context, instruction, _target = await self._setup_context_with_target()
+    async def _setup_context(self, *, allow_system_fallback: bool = False):
+        session, context, instruction, _target = await self._setup_context_with_target(
+            allow_system_fallback=allow_system_fallback
+        )
         return session, context, instruction
+
+    async def _setup_config_context(self):
+        try:
+            return await self._setup_context(allow_system_fallback=False)
+        except TaskError as error:
+            if error.code not in ("host_context_unavailable", "host_account_offline", "host_platform_unavailable"):
+                raise
+            if not await self._setup_config_allows_system_fallback():
+                raise
+            return await self._setup_context(allow_system_fallback=True)
 
     async def _recipient_document(self):
         resolver = getattr(self.controller, "proactive_diagnostic_targets", None)
@@ -1845,7 +2043,7 @@ class SetupWebAPI:
     async def model_tasks(self):
         try:
             username = self._admin()
-            _session, context, _instruction = await self._setup_context()
+            _session, context, _instruction = await self._setup_context(allow_system_fallback=True)
 
             def read_model_tasks():
                 from companion_v2.model_gateway.management import ModelManagement
@@ -1858,7 +2056,7 @@ class SetupWebAPI:
 
             return self._response(Outcome.success(await asyncio.to_thread(read_model_tasks)))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_model_routes_unavailable", "the setup role's model routes could not be read")
 
@@ -1866,7 +2064,7 @@ class SetupWebAPI:
         try:
             username = self._admin()
             data = await self._body({"kind", "operation_key", "edit_token", "changes", "reset"}, optional={"section"})
-            _session, context, _instruction = await self._setup_context()
+            _session, context, _instruction = await self._setup_context(allow_system_fallback=True)
 
             def save_model_task():
                 from companion_v2.model_gateway.management import ModelManagement
@@ -1876,7 +2074,7 @@ class SetupWebAPI:
             saved = await asyncio.to_thread(save_model_task)
             return self._response(Outcome.success(saved))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_model_routes_invalid", "check the selected task, providers and edit token")
 
@@ -1895,7 +2093,7 @@ class SetupWebAPI:
 
             return self._response(Outcome.success(await asyncio.to_thread(read_profile)))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_profile_unavailable", "the selected role and private relationship profiles could not be read")
 
@@ -1906,7 +2104,7 @@ class SetupWebAPI:
             from .persona_workshop_api import PersonaWorkshopWebAPI
             return await PersonaWorkshopWebAPI(view).profile_draft()
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
 
     async def save_profile(self):
         try:
@@ -1934,7 +2132,7 @@ class SetupWebAPI:
                 saved = await asyncio.to_thread(write_profile)
             return self._response(Outcome.success(saved))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_profile_invalid", "review the draft fields and save with the current profile version")
 
@@ -2423,8 +2621,7 @@ class SetupWebAPI:
                 manager = ContactManagement(app, context)
                 current = require(manager.status(operator))
                 enabled_before = current["settings"]["enabled"]
-                self._call_progress_sync(
-                    self.progress.record_test_contact_permission,
+                self.progress.record_test_contact_permission(
                     attempt_id=attempt_id, enabled_before=enabled_before,
                 )
                 if not enabled_before:
@@ -2433,8 +2630,7 @@ class SetupWebAPI:
                         "edit_token": current["edit_token"],
                         "changes": {"enabled": True},
                     }))
-                self._call_progress_sync(
-                    self.progress.record_proactive_test_progress,
+                self.progress.record_proactive_test_progress(
                     attempt_id=attempt_id, stages=stages,
                 )
 
@@ -2475,7 +2671,6 @@ class SetupWebAPI:
             except TaskError:
                 stages.append({"stage": "trusted_candidate", "state": "failed"})
                 await asyncio.to_thread(
-                    self._call_progress_sync,
                     self.progress.record_proactive_test_progress,
                     attempt_id=attempt_id, stages=stages,
                 )
@@ -2490,7 +2685,6 @@ class SetupWebAPI:
                            {"stage": "receipt", "state": "pending"}))
             task_id = app.proactive.task_id(context, opportunity, administrator_test=True)
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.record_proactive_test_progress,
                 attempt_id=attempt_id, route=route, stages=stages, task_id=task_id,
             )
@@ -2506,8 +2700,7 @@ class SetupWebAPI:
 
                 def finish_admission_failed():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=result.failure.code,
@@ -2522,8 +2715,7 @@ class SetupWebAPI:
 
                 def finish_not_started():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_contact_not_started",
@@ -2536,7 +2728,7 @@ class SetupWebAPI:
             last_progress = None
             while asyncio.get_running_loop().time() < deadline:
                 def poll_step_sync():
-                    receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+                    receipt = self.progress.read()["proactive_test"]
                     if not receipt or receipt["attempt_id"] != attempt_id or receipt["state"] != "started":
                         return None, None
                     return receipt, require(app.proactive.observe(context, task.task_id))
@@ -2564,8 +2756,7 @@ class SetupWebAPI:
                         stage_state("delivery", "skipped")
                         stage_state("receipt", "skipped")
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown" if generation == "uncertain" else "failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_generation_failed", report=report(),
@@ -2577,7 +2768,6 @@ class SetupWebAPI:
                                   for item in stages), delivery, observed.get("receipt_ref"))
                 if progress != last_progress:
                     await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.record_proactive_test_progress,
                         attempt_id=attempt_id, stages=stages, route=route,
                         task_id=task.task_id, delivery_state=delivery or "",
@@ -2590,8 +2780,7 @@ class SetupWebAPI:
 
                     def finish_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="delivered",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             report=report(delivery, observed.get("receipt_ref") or ""),
@@ -2607,8 +2796,7 @@ class SetupWebAPI:
 
                     def finish_not_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_not_delivered", report=report(delivery or "skipped"),
@@ -2622,8 +2810,7 @@ class SetupWebAPI:
 
                     def finish_unknown():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="delivery_result_unknown",
@@ -2638,8 +2825,7 @@ class SetupWebAPI:
 
             def finish_timeout():
                 self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                self._call_progress_sync(
-                    self.progress.finish_proactive_test,
+                self.progress.finish_proactive_test(
                     outcome="unknown",
                     finished_at=datetime.now(timezone.utc).isoformat(),
                     error_code="setup_contact_timeout",
@@ -2652,8 +2838,7 @@ class SetupWebAPI:
                 def finish_cancelled():
                     if app is not None and context is not None:
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_test_interrupted",
@@ -2678,8 +2863,7 @@ class SetupWebAPI:
                     for item in stages:
                         if item["state"] == "running":
                             item["state"] = "failed"
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome=outcome,
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=code, report=report(),
@@ -2690,14 +2874,13 @@ class SetupWebAPI:
             await asyncio.to_thread(finish_exception)
 
     async def _restore_test_contact_permission(self, username: str, attempt_id: str) -> None:
-        receipt = (await asyncio.to_thread(self._call_progress_sync, self.progress.read))["proactive_test"]
+        receipt = (await asyncio.to_thread(self.progress.read))["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
             return
         if receipt["contact_enabled_before"]:
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id,
             )
             return
@@ -2713,7 +2896,7 @@ class SetupWebAPI:
 
     def _restore_test_contact_permission_with_context(self, username: str, attempt_id: str,
                                                       app, context) -> None:
-        receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+        receipt = self.progress.read()["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
@@ -2734,4 +2917,4 @@ class SetupWebAPI:
                 require(manager.configure(operator, data))
             else:
                 require(manager.restore_temporary_disable(operator, data))
-        self._call_progress_sync(self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id)
+        self.progress.mark_test_contact_permission_restored(attempt_id=attempt_id)

@@ -10,13 +10,14 @@ from companion_v2.system_prompts.background_rules import (
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 
+from .cadence import CADENCE_INSTRUCTION
 from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
 from .prompts import (DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION)
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance)
 
 
 HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
@@ -26,7 +27,7 @@ HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
 ALERT_SCOPE_INSTRUCTION = ("官方预警只在通告原文明确覆盖配置城市全市或明确列出目标镇街，且没有排除目标时才能联系。"
     "仅有经纬度、级别或模糊的部分地区描述不证明覆盖。写作时从标题或正文摘录连续原文到 coverage_quote，"
     "并输出 coverage=covered；证据不支持时不得编造覆盖结论。")
-WRITE_REACTION_INSTRUCTION = ("若图库表情能自然补足这次分享或情绪，可增加 reaction_intent，"
+WRITE_REACTION_INSTRUCTION = ("若图库表情能自然传达这次分享的语气或情绪，可增加 reaction_intent，"
     "说明想表达的画面、动作和语境；这只是检索意图，不代表图片已选中或发送。")
 WRITE_POKE_INSTRUCTION = ("只有轻轻戳一下比直接开口自然时，才增加 poke_intent:true；"
     "不要声称动作已经执行。")
@@ -84,9 +85,12 @@ def _compact_materials(base, *, history_count):
     return (*other, *selected)
 
 
-def plan_request_for(base, job, records, *, prompt_overrides=None, history_count=3):
+def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=None, history_count=3):
     overrides = prompt_overrides or {}
     official_alert = any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        getattr(preferences, "values", None), job.intent.purpose,
+    )
     stable_instruction = "\n".join(filter(None, (
         overrides.get("contact_plan", CONTACT_PLAN_GUIDANCE).strip(),
         CONTACT_EVIDENCE,
@@ -95,7 +99,7 @@ def plan_request_for(base, job, records, *, prompt_overrides=None, history_count
         "本轮具体的联系目的、来源边界与场景补充位于用户消息的 round_guidance 中，请一并遵循。",
     )))
     variable_instruction = "\n".join(part for part in (
-        PURPOSE_INSTRUCTIONS[job.intent.purpose],
+        purpose_instruction,
         _source_guidance(job, records),
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         _diagnostic_guidance(job, writing=False),
@@ -126,12 +130,26 @@ def plan_output(text):
     return data
 
 
+def _material_has_cadence(materials):
+    for item in materials:
+        if item.purpose != "contact_intent":
+            continue
+        try:
+            parsed = json.loads(item.payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("cadence") is not None:
+            return True
+    return False
+
+
 def write_request_for(base, job, records, preferences, *, reactions_available, voice_available,
                       poke_available, extra_instruction, variable_extra_instruction="",
                       generated_images_available=False, prompt_overrides=None):
     overrides = prompt_overrides or {}
     brief = PromptMaterial(GROUP, "contact_brief", json.dumps(job.plan, ensure_ascii=False))
-    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 2)), brief)
+    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 5)), brief)
+    has_cadence = _material_has_cadence(materials)
     news = job.intent.purpose == "news" or "news_event" in (job.automatic_origin or {})
     greeting_event = (job.automatic_origin or {}).get("greeting_event")
     greeting = job.intent.purpose == "greeting" or greeting_event
@@ -152,8 +170,11 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         extra_instruction,
         "本轮具体的联系目的、来源边界、可用互动能力与场景补充位于用户消息的 round_guidance 中，请一并严格遵循。",
     ) if part)
+    _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
+        preferences.values, job.intent.purpose,
+    )
     variable_instruction = "\n".join(part for part in (
-        PURPOSE_INSTRUCTIONS[job.intent.purpose],
+        purpose_instruction,
         _source_guidance(job, records),
         effective_template(preferences.values, "news_sharing_prompt") if news else "",
         news_length,
@@ -162,13 +183,14 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
             and greeting_event.get("kind") == "insomnia_night" else "",
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         WRITE_REACTION_INSTRUCTION if reactions_available else "",
-        GENERATED_IMAGE_INSTRUCTION if generated_images_available else "",
-        ("声音更适合这句话时可增加 voice_intent:true；中文直接朗读 text，只有外语配音才增加 voice_text，"
+        overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
+        ("声音更适合这句话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
          "不补充新问题或事实；正文始终完整保留。语音使用" +
          {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
          "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if voice_available else "",
         WRITE_POKE_INSTRUCTION if poke_available else "",
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
+        CADENCE_INSTRUCTION if has_cadence else "",
         variable_extra_instruction,
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
@@ -181,6 +203,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
 def write_output(text, confidence):
     data = json.loads(text)
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
+               "visual_scene_worthy", "image_subject_mode", "voice_worthy",
                "coverage", "coverage_quote"}
     if (type(data) is not dict or set(data) - allowed or type(data.get("text")) is not str
             or not data["text"].strip()):

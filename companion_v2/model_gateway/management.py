@@ -27,6 +27,7 @@ from .pricing import (
 from .pricing_catalog import PriceCatalogStore
 from .reply_efficiency import reply_efficiency_report
 from .refusal import canonical_refusal_terms
+from .fallbacks import fallback_ids
 from .replacement_rules import checked_rules, output_capabilities, validate_targets
 from .usage import MAIN_CHAIN_KIND, ModelUsageReport, usage_source
 from .maintenance_cache import (
@@ -72,6 +73,7 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
     provider_models = {item.binding.provider: item.model for item in router_providers}
     provider_clusters = {}
     provider_own_sources = {}
+    provider_official_vendors = {}
     for pid_key, info in meta_map.items():
         if type(pid_key) is not str or not isinstance(info, dict):
             continue
@@ -81,7 +83,9 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
             provider_clusters[pid_key] = info["cluster_id"]
         if isinstance(info.get("own_source_ids"), (set, frozenset, list, tuple)):
             provider_own_sources[pid_key] = frozenset(str(x) for x in info["own_source_ids"] if x)
-    return provider_models, provider_clusters, provider_own_sources
+        if type(info.get("official_vendor")) is str and info["official_vendor"].strip():
+            provider_official_vendors[pid_key] = info["official_vendor"].strip()
+    return provider_models, provider_clusters, provider_own_sources, provider_official_vendors
 
 
 def _make_pricing_resolver(
@@ -90,7 +94,9 @@ def _make_pricing_resolver(
     provider_models,
     provider_clusters,
     provider_own_sources,
+    provider_official_vendors=None,
 ):
+    official_vendors = provider_official_vendors if isinstance(provider_official_vendors, dict) else {}
     usd_cny_rate = effective_usd_cny_rate(pricing_settings)
     raw_base_pair_cache = {}
     has_schedule_pair_cache = {}
@@ -110,6 +116,7 @@ def _make_pricing_resolver(
                 pricing_settings,
                 catalog=pricing_catalog,
                 own_source_ids=provider_own_sources.get(pid, frozenset()),
+                official_vendor=official_vendors.get(pid, ""),
             )
         return raw_base_pair_cache[pair]
 
@@ -129,6 +136,7 @@ def _make_pricing_resolver(
                     catalog=pricing_catalog,
                     cluster_id=provider_clusters.get(pid),
                     own_source_ids=provider_own_sources.get(pid, frozenset()),
+                    official_vendor=official_vendors.get(pid, ""),
                     precomputed_base=_raw_base_for_pair(pid, cmodel),
                 )
             return static_eff_pair_cache[pair]
@@ -140,6 +148,7 @@ def _make_pricing_resolver(
             cluster_id=provider_clusters.get(pid),
             timestamp=call_ts,
             own_source_ids=provider_own_sources.get(pid, frozenset()),
+            official_vendor=official_vendors.get(pid, ""),
             precomputed_base=_raw_base_for_pair(pid, cmodel),
         )
 
@@ -456,14 +465,12 @@ class ModelManagement:
         parent_fallback = inherited_saved.fields[profile.group + ".fallback"]
         # Only a real row is a stored value; without one the field carries the
         # registry default, while dispatch resolves the host route instead.
-        stored_provider = (self.app.router.providers.get(parent_fallback.value)
-                           if parent_fallback.source is not None and parent_fallback.value
-                           else None)
-        fields["fallback"]["parent_stored"] = (
-            parent_fallback.value if parent_fallback.source is not None else "")
-        fields["fallback"]["parent_stored_usable"] = bool(
-            stored_provider is not None
-            and set(profile.capabilities).issubset(stored_provider.capabilities))
+        stored_ids = fallback_ids(parent_fallback.value) if parent_fallback.source is not None else ()
+        usable_ids = tuple(item for item in stored_ids if self.app.router._resolves(item, profile))
+        if usable_ids and parent_fallback.source.layer is ConfigLayer.INSTALLATION:
+            stored_ids = usable_ids
+        fields["fallback"]["parent_stored"] = "\n".join(stored_ids)
+        fields["fallback"]["parent_stored_usable"] = bool(stored_ids and usable_ids == stored_ids)
         for name in ("fallback",):
             raw = saved.fields[profile.group + "." + name]
             routed = current.fields[profile.group + "." + name]
@@ -486,6 +493,27 @@ class ModelManagement:
                 fields[name]["stored_value"] = raw.value
                 fields[name]["recovered_value"] = (
                     profile.default_fallback or provider_default or profile.default_provider)
+        # Flag any saved/effective provider or fallback that no longer exists in
+        # the live AstrBot provider catalog (without mutating user choices).
+        def _is_stale_provider(pid: str) -> bool:
+            try:
+                return self.app.router.provider_for(pid) is None
+            except TaskError:
+                return True
+
+        for name in ("provider", "fallback"):
+            value = fields[name]["value"]
+            if isinstance(value, str) and value.strip():
+                tokens = (
+                    [part.strip() for part in value.replace("\n", ",").split(",") if part.strip()]
+                    if name == "fallback" else [value.strip()]
+                )
+                stale_ids = [pid for pid in tokens if _is_stale_provider(pid)]
+                if stale_ids:
+                    fields[name]["stale"] = True
+                    fields[name]["stale_reason"] = "AstrBot 中已删除或停用该模型"
+                    if name == "fallback" and len(tokens) > 1:
+                        fields[name]["stale_ids"] = stale_ids
         application = require(self.app.configuration.application_status(operator,
             target=_target(self.context, layer), group_id=profile.group, observed_at=self.app.now()))
         sections = self._prompt_sections(operator, profile, layer)
@@ -624,6 +652,7 @@ class ModelManagement:
         selected_layer = ConfigLayer(layer)
         with self.app.runtime.read_snapshot():
             self._authorize(operator)
+            live_providers = self.app.router.live_providers()
             return {"configuration_layer": selected_layer.value,
                     "tasks": [self._project(operator, profile, selected_layer)
                               for profile in self.app.router.profiles.values()],
@@ -632,7 +661,7 @@ class ModelManagement:
                                    "supports_model_override": provider.supports_model_override,
                                    "supports_video_relay": provider.supports_video_relay,
                                    "model": provider.model}
-                                   for provider in self.app.router.providers.values()],
+                                   for provider in live_providers.values()],
                     "host_state": self.app.state}
 
     @outcome
@@ -664,12 +693,13 @@ class ModelManagement:
                 pre_pricing_file_key = pricing_fingerprint(runtime, pricing_revision)
                 pre_pricing_settings = PricingSettingsStore(runtime.data_root).read_safe()
                 pre_pricing = pricing_summary(pre_pricing_settings, now=pre_now)
-                pre_models, pre_clusters, pre_own_sources = _resolve_provider_pricing_meta(
+                pre_models, pre_clusters, pre_own_sources, pre_official_vendors = _resolve_provider_pricing_meta(
                     self.app.router.providers.values(), provider_metadata
                 )
                 pre_pricing_key = (
                     pre_pricing_file_key, pre_pricing["revision"], tuple(sorted(pre_models.items())),
                     tuple(sorted(pre_clusters.items())), tuple(sorted(pre_own_sources.items())),
+                    tuple(sorted(pre_official_vendors.items())),
                 )
                 pre_cache_ver = (pre_pricing_key, pre_gen)
                 if pre_cache.needs_core_history_prewarm(
@@ -687,6 +717,7 @@ class ModelManagement:
                         pre_models,
                         pre_clusters,
                         pre_own_sources,
+                        pre_official_vendors,
                     )
                     preloaded_hist = pre_cache.prewarm_core_history(
                         runtime,
@@ -735,13 +766,14 @@ class ModelManagement:
                 preloaded_hist = None
                 pre_pricing_catalog = None
             pricing = pricing_summary(pricing_settings, now=now)
-            provider_models, provider_clusters, provider_own_sources = _resolve_provider_pricing_meta(
+            provider_models, provider_clusters, provider_own_sources, provider_official_vendors = _resolve_provider_pricing_meta(
                 self.app.router.providers.values(), provider_metadata
             )
 
             pricing_key = (
                 file_key, pricing["revision"], tuple(sorted(provider_models.items())),
                 tuple(sorted(provider_clusters.items())), tuple(sorted(provider_own_sources.items())),
+                tuple(sorted(provider_official_vendors.items())),
             )
             cache = None
             disk_clear_epoch = None
@@ -795,6 +827,7 @@ class ModelManagement:
                 provider_models,
                 provider_clusters,
                 provider_own_sources,
+                provider_official_vendors,
             )
 
             base_rule_cache = {}
@@ -816,6 +849,7 @@ class ModelManagement:
                         catalog=pricing_catalog,
                         cluster_id=provider_clusters.get(pid),
                         own_source_ids=provider_own_sources.get(pid, frozenset()),
+                        official_vendor=provider_official_vendors.get(pid, ""),
                     )
                 return complex_cache[pid]
 
@@ -1487,6 +1521,14 @@ class ModelManagement:
             raise TaskError("model_configuration_invalid", "check the refusal match terms") from error
         if "refusal_terms" in changes:
             changes = {**changes, "refusal_terms": values["refusal_terms"]}
+        if "fallback" in changes:
+            try:
+                if not isinstance(changes["fallback"], (str, list)):
+                    raise ValueError("expected a model ID or list")
+                values["fallback"] = "\n".join(fallback_ids(changes["fallback"], strict=True))
+                changes = {**changes, "fallback": values["fallback"]}
+            except ValueError as error:
+                raise TaskError("model_configuration_invalid", "check the ordered fallback providers") from error
         if (type(values["provider"]) is not str or type(values["fallback"]) is not str
                 or type(values["prompt"]) is not str
                 or len(values["prompt"]) > 8000 or type(values["max_output_tokens"]) is not int
@@ -1524,13 +1566,13 @@ class ModelManagement:
                              # it inherits is a real value, dispatch will use it,
                              # so a collision with the saved fallback is real.
                              or current.fields[profile.group + ".provider"].source is not None)
-        if (checking_provider and fallback_explicit and routed_fallback
-                and routed_fallback == routed_provider):
+        backups = fallback_ids(routed_fallback)
+        if checking_provider and fallback_explicit and routed_provider in backups:
             raise TaskError("model_fallback_duplicate", "fallback must differ from the primary provider")
         # Check the route this save leaves behind, including a recovered row that
         # becomes live again: its capabilities and ceiling were never checked by
         # the projection, which had replaced or emptied it.
-        selected = [routed_provider] + ([routed_fallback] if routed_fallback else [])
+        selected = [routed_provider, *(item for item in backups if item != routed_provider)]
         for provider_id in selected:
             provider = self.app.router.provider_for(provider_id)
             if provider is None:

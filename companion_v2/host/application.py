@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import Path
+from time import monotonic
 import json
 import traceback
 
@@ -34,6 +35,7 @@ from companion_v2.conversation.style_context import ConversationExpressionStyleC
 from companion_v2.conversation.open_items_context import OpenItemsReader
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.storage.image_migration import migrate_image_payloads_in_background
+from companion_v2.storage.runtime import StorageReaderBusyError
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.conversation.delivery import LocalConversationDelivery
 from companion_v2.conversation.pokes import PokeReplyModel
@@ -243,6 +245,22 @@ class CompanionApplication:
     # 60 ms is far below the 1 s the runtime already calls a slow operation, and far
     # above what the rotation needs when the store is healthy.
     TICK_BUDGET_SECONDS = 0.06
+    # Maximum idle wait when no deadline is nearer.  Operators or tests may tune
+    # this cadence without altering immediate wakeups via ``notify()``.
+    IDLE_TICK_INTERVAL_SECONDS = 1.0
+    # Bounded cooperative yield when a tick overflows ``TICK_BUDGET_SECONDS`` or
+    # defers on a transient SQLite lock.  Instead of spinning with ``timeout=0``
+    # (``await asyncio.sleep(0)``) and starving sibling HTTP/WebUI handlers on the
+    # shared event loop, the driver yields via ``_wake.wait()`` with bounded
+    # exponential backoff so foreground intake still wakes immediately while
+    # deferred background slices drain smoothly without spin storms.
+    MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS = 0.02
+    MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS = 0.25
+    SQLITE_DEFERRED_YIELD_SECONDS = 0.05
+    # Cap consecutive 0 ms continuation turns even when background units report
+    # ready pages or a deadline is already due, preventing unbounded loop starvation.
+    IMMEDIATE_SPIN_BURST_LIMIT = 2
+    COOPERATIVE_SPIN_YIELD_SECONDS = 0.01
     # Names of the units whose result means "this owner has more ready pages". The
     # sleep calculation reads their results by prefix.
     BACKGROUND_UNIT_PREFIX = "background-"
@@ -257,7 +275,9 @@ class CompanionApplication:
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
                  qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
-                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH, wake_port=None,
+                 live_provider_ids=None, catalog_signature=None,
+                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
+                 external_memory_reader=None, wake_port=None,
                  search_port_factory=None, configuration_store=None, reference_owner_resolver=None):
         if type(owns_runtime) is not bool or not any(p.kind == REPLY_KIND and p.lane is Lane.FOREGROUND for p in profiles):
             raise ValueError("assembly requires a foreground reply profile and explicit runtime ownership")
@@ -282,6 +302,7 @@ class CompanionApplication:
         # resolved per conversation context so one shared application can serve
         # multiple targets and roles without sharing credentials.
         self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
         self.image_review = None
         # Reserve a child slot for each concurrently running parent when tools are installed.
         self.worker_limit = limits.foreground_slots // 2 if external is not None else limits.foreground_slots
@@ -506,7 +527,9 @@ class CompanionApplication:
         self.messages.reply_pokes = sender.supports_poke
         self.router = ModelRouter(self.configuration, profiles, providers,
                                   default_provider_resolver=default_provider_resolver,
-                                  provider_lookup=provider_lookup)
+                                  provider_lookup=provider_lookup,
+                                  live_provider_ids=live_provider_ids,
+                                  catalog_signature=catalog_signature)
         self.gateway = LocalModelGateway(self.router, BudgetLedger(runtime, budget, budget_soft), self.tasks)
         self.background_waiting = BackgroundTaskQueue(self.tasks)
         self.authoring.attach(self.gateway, require_running=self.require_running, waiting=self.background_waiting)
@@ -543,12 +566,15 @@ class CompanionApplication:
         self.memory_reflection.attach(self.memory, self.gateway, require_running=self.require_running)
         self.proactive.attach(self.gateway, self.outbound, require_running=self.require_running, notify=self.notify)
         self.proactive.images.quota = self.messages.image_quota
+        self.proactive.images.app = self
         self.proactive.history = self.background_history
         self.messages.proactive_inspirations = self.proactive.inspirations
         # The contact worker reads the same memory the reply path reads, so a
         # proactive body cannot contradict a stored fact. Memory stays optional:
         # an unwired host keeps generating contacts without it.
         self.proactive.attach_memory(self.memory)
+        if external_memory_reader is not None:
+            self.proactive.attach_external_memory(external_memory_reader)
         self.proactive.role_state = self.role_state
         self.proactive.life_context = self.life_context
         self.proactive.calendar = self.calendar
@@ -567,6 +593,16 @@ class CompanionApplication:
                                                     context, at)["settings"],
                                                 notify=self.notify)
         self.proactive.schedule = self.contact_schedule
+        from companion_v2.proactive.reminder_events import ReminderVoiceEvents
+        def _on_reminder_voice_pending():
+            self.contact_schedule.mark_urgent_reminder()
+            self.notify()
+        self.reminder_events = ReminderVoiceEvents(
+            self.proactive, self.agenda, self.agenda_background,
+            on_pending=_on_reminder_voice_pending,
+        )
+        self.agenda_background.reminder_voice = self.reminder_events
+        self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
         self.journal_triggers = JournalTriggers(self.journal_writer, self.journal_material_collector,
@@ -588,7 +624,8 @@ class CompanionApplication:
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,
-                                   web_search_factory=search_port_factory)
+                                   web_search_factory=search_port_factory,
+                                   configuration=self.configuration)
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
@@ -610,6 +647,7 @@ class CompanionApplication:
         if limits.foreground_slots >= 2:
             self.generator.send_stream_part = stream_sender
         self.state = "new"
+        self._started_monotonic: float | None = None
         self.failure_code = None
         self.failure_detail = None
         self._wake = asyncio.Event()
@@ -686,6 +724,14 @@ class CompanionApplication:
             raise ValueError("Laya decision resolver must be callable or None")
         self.laya_decision_resolver = resolver
         self.messages.laya_decision_resolver = resolver
+        self.proactive.laya_decision_resolver = resolver
+
+    def attach_decision_provider(self, resolver):
+        """Attach an optional host SystemOne/JEV decision provider resolver (zero hard dependency)."""
+        if resolver is not None and not callable(resolver):
+            raise ValueError("decision provider resolver must be callable or None")
+        self.decision_provider_resolver = resolver
+        self.proactive.decision_provider_resolver = resolver
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         async with self._closing:
@@ -754,7 +800,27 @@ class CompanionApplication:
                     break
                 await asyncio.sleep(0)
             require(self.tasks.check_generation())
+            try:
+                stats = self.tasks.storage_stats()
+                if stats["total"] >= int(stats["retained_tasks"] * 0.85):
+                    post_prune = self.tasks.prune_terminal_tasks(
+                        emergency_evict=stats["total"] >= stats["retained_tasks"],
+                    )
+                    if post_prune.tasks_deleted:
+                        logger.info(
+                            "[CompanionV2] 启动恢复后终态任务清理完成 pruned=%d child_rows=%d remaining=%d limit=%d",
+                            post_prune.tasks_deleted,
+                            post_prune.child_rows_deleted,
+                            post_prune.remaining_total,
+                            self.tasks.limits.retained_tasks,
+                        )
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 启动恢复后终态任务清理跳过 error_type=%s",
+                    type(error).__name__,
+                )
             self.state = "running"
+            self._started_monotonic = monotonic()
             self._image_migration_task = asyncio.create_task(
                 migrate_image_payloads_in_background(self.runtime),
                 name="companion-v2:image-payload-migration",
@@ -787,6 +853,7 @@ class CompanionApplication:
         if context.scope.kind is ScopeKind.GROUP:
             self.notify()
             return batch_id
+        self.reminder_events.cancel_on_user_reply(context.scope, at=event.received_at)
         # Schedule persistence is optional for reply admission and can wait until
         # the intake transaction has committed.
         self.memory_schedule.schedule_configuration(context, role_instruction)
@@ -799,7 +866,7 @@ class CompanionApplication:
         self.notify()
         return batch_id
 
-    def busy_deferral(self, context, event):
+    def busy_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window delays its own passive reply.
 
         The delay is judged from the role's accepted schedule and is written into
@@ -812,11 +879,12 @@ class CompanionApplication:
         try:
             record = self.messages._read_source(event.source, context, event.capability, self.now())
             text = record.payload if record.content_hash == event.input_hash else ""
-            return busy_gate.deferral(self.runtime, context, text=text, now=self.now())
+            return busy_gate.deferral(self.runtime, context, text=text, now=self.now(),
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
-    def rest_deferral(self, context, event):
+    def rest_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window holds a reply while the role is resting.
 
         The rest gate decides inside its own sleep window whether to answer now;
@@ -832,7 +900,8 @@ class CompanionApplication:
             return rest_gate.deferral(self.runtime, context, text=text, now=self.now(),
                                       event_key=event.scoped_key, source=event.source,
                                       capability=event.capability,
-                                      body_clock=self.role_state.body_clock)
+                                      body_clock=self.role_state.body_clock,
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
@@ -966,7 +1035,12 @@ class CompanionApplication:
             logger.warning("[CompanionV2] SQLite WAL checkpoint failed error_type=%s", type(error).__name__)
 
     def _run_periodic_telemetry_retention(self):
-        """Archive cold telemetry, prune expired ephemeral metadata, and incrementally reclaim pages."""
+        """Archive cold telemetry, prune expired ephemeral metadata and terminal tasks, and incrementally reclaim pages."""
+        from companion_v2.execution.retention import (
+            DEFAULT_RETENTION_DAYS,
+            PERIODIC_HIGH_WATER_RATIO,
+            PERIODIC_LOW_WATER_RATIO,
+        )
         from companion_v2.storage.telemetry_archive import (
             DEFAULT_TELEMETRY_TTL_DAYS,
             archive_cold_telemetry,
@@ -976,13 +1050,21 @@ class CompanionApplication:
 
         now_at = self.now()
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
+        task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
         metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
+        task_prune = self.tasks.prune_terminal_tasks(
+            retention_days=task_retention_days,
+            high_water_ratio=PERIODIC_HIGH_WATER_RATIO,
+            low_water_ratio=PERIODIC_LOW_WATER_RATIO,
+            now=now_at,
+        )
         freed_pages = 0
         did_work = (
             archive_stats.get("core_rows_archived", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
+            or task_prune.tasks_deleted > 0
         )
         if did_work:
             inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
@@ -996,17 +1078,20 @@ class CompanionApplication:
                     )
             self._checkpoint_wal_stores()
             logger.info(
-                "[CompanionV2] 定时冷遥测归档与元数据清理完成 core_archived=%d laya_archived=%d "
-                "metadata_pruned=%d freed_pages=%d ttl_days=%d",
+                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d laya_archived=%d "
+                "metadata_pruned=%d tasks_pruned=%d task_child_rows=%d freed_pages=%d ttl_days=%d",
                 archive_stats.get("core_rows_archived", 0),
                 archive_stats.get("laya_payloads_archived", 0),
                 metadata_stats.get("total_pruned", 0),
+                task_prune.tasks_deleted,
+                task_prune.child_rows_deleted,
                 freed_pages,
                 ttl_days,
             )
         return {
             "archive": archive_stats,
             "metadata_prune": metadata_stats,
+            "task_prune": task_prune.as_dict(),
             "freed_pages": freed_pages,
         }
 
@@ -1292,6 +1377,96 @@ class CompanionApplication:
         except Exception as error:
             logger.warning("[CompanionV2] 模型过期预留回收失败 error_type=%s", type(error).__name__)
 
+    def _admit_foreground_work(self, active, limit):
+        def slots_for(work):
+            batch = self.messages.batch(work.batch_id)
+            values = json.loads(batch["contributions_json"]).get("reply_settings", {}).get("settings", {})
+            if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
+                    and values.get("streaming_mode", "buffered") == "incremental"
+                    and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2):
+                return 2
+            return 1
+
+        used = sum(slots_for(work) for work in active)
+        admitted = []
+        for work in require(self.flow.advance(limit=limit, excluded=tuple(work.batch_id for work in active))):
+            slots = slots_for(work)
+            if used + slots > self.tasks.limits.foreground_slots:
+                self.flow.defer(work.batch_id)
+                continue
+            used += slots
+            admitted.append(work)
+        return admitted
+
+    async def _advance_foreground(self):
+        require(await self._run_in_thread(self.tasks.check_generation))
+        for task_id, (work, worker) in tuple(self._workers.items()):
+            if worker.done():
+                if not worker.cancelled():
+                    await self._run_in_thread(self.flow.completed, work.batch_id, worker.result())
+                del self._workers[task_id]
+        available = self.worker_limit - len(self._workers)
+        if available > 0:
+            active = tuple(work for work, _ in self._workers.values())
+            for work in await self._run_in_thread(self._admit_foreground_work, active, available):
+                worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
+                                             name="companion:flow:" + work.batch_id)
+                self._workers[work.task_id] = (work, worker)
+                worker.add_done_callback(lambda done: self.notify())
+
+    def _next_drive_wake(self, excluded, *, check_flow):
+        candidates = (
+            self.flow.next_wake(excluded=excluded) if check_flow else None,
+            self.memory_schedule.next_wake(),
+            self.journal_schedule.next_wake(),
+        )
+        return min((deadline for deadline in candidates if deadline is not None), default=None)
+
+    def _next_drive_wait(self, *, maintenance, deadline, now, overflow_streak: int, spin_streak: int):
+        """Compute ``(timeout_seconds, next_overflow_streak, next_spin_streak, force_cooperative_yield)``.
+
+        A slice that overflowed ``TICK_BUDGET_SECONDS`` or deferred on a transient
+        SQLite lock never falls into a 0 ms busy-spin loop: it returns a bounded
+        positive backoff so the shared asyncio loop can serve WebUI/HTTP I/O
+        while still waking immediately on foreground ``self.notify()``.
+        """
+        sqlite_deferred = any(
+            isinstance(value, dict) and value.get("deferred") == "sqlite_operational_error"
+            for value in maintenance.results.values()
+        )
+        has_more_pages = any(
+            bool(value) for name, value in maintenance.results.items()
+            if name.startswith(self.BACKGROUND_UNIT_PREFIX)
+        )
+        raw_deadline = max(0.0, (deadline - now).total_seconds()) if deadline is not None else None
+        deadline_due = raw_deadline is not None and raw_deadline <= 0.0
+
+        max_yield = max(0.005, float(self.MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS))
+        if not maintenance.completed:
+            next_overflow = overflow_streak + 1
+            base = (
+                float(self.SQLITE_DEFERRED_YIELD_SECONDS)
+                if sqlite_deferred
+                else float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)
+            )
+            yield_seconds = min(max_yield, max(0.005, base) * (2 ** min(next_overflow - 1, 4)))
+            return yield_seconds, next_overflow, 0, next_overflow >= 3
+
+        if has_more_pages or deadline_due:
+            next_spin = spin_streak + 1
+            if next_spin <= int(self.IMMEDIATE_SPIN_BURST_LIMIT):
+                return 0.0, 0, next_spin, False
+            base_spin = max(0.005, float(self.COOPERATIVE_SPIN_YIELD_SECONDS))
+            yield_seconds = min(
+                max_yield,
+                base_spin * (2 ** min(next_spin - int(self.IMMEDIATE_SPIN_BURST_LIMIT) - 1, 4)),
+            )
+            return yield_seconds, 0, next_spin, next_spin >= int(self.IMMEDIATE_SPIN_BURST_LIMIT) + 3
+
+        idle_cap = max(0.05, float(self.IDLE_TICK_INTERVAL_SECONDS))
+        wait_seconds = min(raw_deadline, idle_cap) if raw_deadline is not None else idle_cap
+        return wait_seconds, 0, 0, False
+
     async def _drive(self):
         try:
             loop = asyncio.get_running_loop()
@@ -1301,105 +1476,84 @@ class CompanionApplication:
             next_wal_checkpoint = loop.time()
             next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
             next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+            overflow_streak = 0
+            spin_streak = 0
             while self.state == "running":
                 self._wake.clear()
-                require(self.tasks.check_generation())
-                for task_id, (work, worker) in tuple(self._workers.items()):
-                    if worker.done():
-                        del self._workers[task_id]
-                        if not worker.cancelled():
-                            self.flow.completed(work.batch_id, worker.result())
-                excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                available = self.worker_limit - len(self._workers)
-                if available > 0:
-                    def slots_for(work):
-                        batch = self.messages.batch(work.batch_id)
-                        saved = json.loads(batch["contributions_json"]).get("reply_settings", {})
-                        values = saved.get("settings", {})
-                        return 2 if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
-                            and values.get("streaming_mode", "buffered") == "incremental"
-                            and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2) else 1
-
-                    used = sum(slots_for(work) for work, _ in self._workers.values())
-                    for work in require(self.flow.advance(limit=available, excluded=excluded)):
-                        slots = slots_for(work)
-                        if used + slots > self.tasks.limits.foreground_slots:
-                            self.flow.defer(work.batch_id)
-                            continue
-                        used += slots
-                        worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
-                                                     name="companion:flow:" + work.batch_id)
-                        self._workers[work.task_id] = (work, worker)
-                        worker.add_done_callback(lambda done: self.notify())
-                # Receipt notifications first release completed delivery workers
-                # and admit due parts. Planners run below, after send work starts.
-                # The whole maintenance rotation is one bounded slice: the units and
-                # their order are unchanged, but a pass that runs long leaves the
-                # rest for the next one instead of holding the loop (see
-                # ``companion_v2.host.tick_budget``). Every deadline below is read
-                # from durable state, so it can be computed even when the unit that
-                # would refresh that state was deferred.
-                maintenance = await self._maintenance.advance()
-                excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                deadline = self.flow.next_wake(excluded=excluded) if len(self._workers) < self.worker_limit else None
-                memory_deadline = self.memory_schedule.next_wake()
-                if memory_deadline is not None:
-                    deadline = min(deadline, memory_deadline) if deadline else memory_deadline
-                journal_deadline = self.journal_schedule.next_wake()
-                if journal_deadline is not None:
-                    deadline = min(deadline, journal_deadline) if deadline else journal_deadline
-                # A slice that ran out of budget has work ready right now, and so has
-                # a background unit that reported more pages; both mean "do not sleep".
-                more_background = not maintenance.completed or any(
-                    bool(value) for name, value in maintenance.results.items()
-                    if name.startswith(self.BACKGROUND_UNIT_PREFIX))
-                await asyncio.sleep(0)
-                if loop.time() >= next_contact_schedule_check:
-                    await self.contact_schedule.advance_async()
-                    next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
-                await asyncio.sleep(0)
-                if loop.time() >= next_wal_checkpoint:
-                    checkpoint = getattr(self.runtime, "checkpoint_passive", None)
-                    config_store = getattr(self.runtime, "configuration_store", None)
-                    has_config_checkpoint = (
-                        config_store is not None
-                        and config_store is not self.runtime
-                        and callable(getattr(config_store, "checkpoint_passive", None))
-                    )
-                    worker = self._wal_checkpoint_worker
-                    if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
-                        worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
-                                                     name="companion:sqlite-wal-checkpoint")
-                        worker.add_done_callback(self._report_wal_checkpoint)
-                        self._wal_checkpoint_worker = worker
-                    next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
-                if loop.time() >= next_telemetry_retention:
-                    retention_worker = self._telemetry_retention_worker
-                    if retention_worker is None or retention_worker.done():
-                        retention_worker = asyncio.create_task(
-                            asyncio.to_thread(self._run_periodic_telemetry_retention),
-                            name="companion:sqlite-telemetry-retention",
-                        )
-                        retention_worker.add_done_callback(self._report_telemetry_retention)
-                        self._telemetry_retention_worker = retention_worker
-                    next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
-                if loop.time() >= next_budget_reclaim:
-                    # Maintenance, not a request path: a superseded or shutting-down
-                    # controller simply leaves reclamation to the next startup.
-                    await self._reclaim_expired_reservations()
-                    next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-                delivery_deadline = self.background.next_wake()
-                if delivery_deadline is not None:
-                    deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
-                timeout = max(0, (deadline - self.now()).total_seconds()) if deadline else None
-                timeout = 0 if more_background else min(timeout, 1.0) if timeout is not None else 1.0
-                if timeout == 0:
-                    await asyncio.sleep(0)  # Bounded pages yield to intake, cancellation and other routes.
-                    continue
                 try:
-                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-                except asyncio.TimeoutError:
-                    pass
+                    await self._advance_foreground()
+                    # Receipt notifications first release completed delivery workers
+                    # and admit due parts. Planners run below, after send work starts.
+                    # The whole maintenance rotation is one bounded slice: the units and
+                    # their order are unchanged, but a pass that runs long leaves the
+                    # rest for the next one instead of holding the loop (see
+                    # ``companion_v2.host.tick_budget``). Every deadline below is read
+                    # from durable state, so it can be computed even when the unit that
+                    # would refresh that state was deferred.
+                    maintenance = await self._maintenance.advance()
+                    excluded = tuple(work.batch_id for work, _ in self._workers.values())
+                    deadline = await self._run_in_thread(
+                        self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
+                    )
+                    await asyncio.sleep(0)
+                    if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
+                        await self.contact_schedule.advance_async()
+                        next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
+                    await asyncio.sleep(0)
+                    if loop.time() >= next_wal_checkpoint:
+                        checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+                        config_store = getattr(self.runtime, "configuration_store", None)
+                        has_config_checkpoint = (
+                            config_store is not None
+                            and config_store is not self.runtime
+                            and callable(getattr(config_store, "checkpoint_passive", None))
+                        )
+                        worker = self._wal_checkpoint_worker
+                        if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
+                            worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
+                                                         name="companion:sqlite-wal-checkpoint")
+                            worker.add_done_callback(self._report_wal_checkpoint)
+                            self._wal_checkpoint_worker = worker
+                        next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
+                    if loop.time() >= next_telemetry_retention:
+                        retention_worker = self._telemetry_retention_worker
+                        if retention_worker is None or retention_worker.done():
+                            retention_worker = asyncio.create_task(
+                                asyncio.to_thread(self._run_periodic_telemetry_retention),
+                                name="companion:sqlite-telemetry-retention",
+                            )
+                            retention_worker.add_done_callback(self._report_telemetry_retention)
+                            self._telemetry_retention_worker = retention_worker
+                        next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
+                    if loop.time() >= next_budget_reclaim:
+                        # Maintenance, not a request path: a superseded or shutting-down
+                        # controller simply leaves reclamation to the next startup.
+                        await self._reclaim_expired_reservations()
+                        next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+                    delivery_deadline = await self._run_in_thread(self.background.next_wake)
+                    if delivery_deadline is not None:
+                        deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
+                    timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
+                        maintenance=maintenance,
+                        deadline=deadline,
+                        now=self.now(),
+                        overflow_streak=overflow_streak,
+                        spin_streak=spin_streak,
+                    )
+                    if timeout == 0:
+                        await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
+                        continue
+                    if force_yield and self._wake.is_set():
+                        # Even if workers keep calling notify() during sustained budget
+                        # overflow, yield a real timer slice so HTTP/WebUI handlers run.
+                        await asyncio.sleep(min(timeout, float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)))
+                        continue
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                except StorageReaderBusyError:
+                    await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
         except Exception as error:

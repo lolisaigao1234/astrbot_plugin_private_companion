@@ -1914,6 +1914,16 @@ window.CompanionContactPage = (() => {
     if (!Number.isFinite(numeric) || !Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return 0;
     return Math.max(0, Math.min(1, (numeric - lo) / (hi - lo)));
   }
+  const PURPOSE_GUIDANCE_MODES = [
+    ["default", "沿用内置默认"],
+    ["custom", "自定义本轮指导"],
+    ["off", "关闭内置表达/提问引导"],
+  ];
+  const PURPOSE_GUIDANCE_LABELS = {
+    default: "沿用内置默认",
+    custom: "自定义指导",
+    off: "已关闭内置引导",
+  };
   function purposeRow(name, label) {
     const enabled = value(name + ".enabled") !== false;
     const weight = Number(value(name + ".weight"));
@@ -1923,6 +1933,10 @@ window.CompanionContactPage = (() => {
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
     const weightVal = Math.max(0.1, Math.min(5, Number.isFinite(weight) ? weight : 1));
     const ratio = sliderRatio(weightVal, 0.1, 5).toFixed(6);
+    const rawGuidanceMode = value(name + ".guidance_mode");
+    const guidanceMode = ["default", "custom", "off"].includes(rawGuidanceMode) ? rawGuidanceMode : "default";
+    const guidancePrompt = typeof value(name + ".guidance_prompt") === "string" ? value(name + ".guidance_prompt") : "";
+    const guidanceDirty = dirty(name + ".guidance_mode") || dirty(name + ".guidance_prompt");
     return `<article class="ct-purpose${enabled ? " is-on" : ""}"
       data-purpose="${e(name)}">
       <label class="ct-check">
@@ -1944,6 +1958,28 @@ window.CompanionContactPage = (() => {
           : status === "available" ? `<span class="ct-chip is-ok">全局默认开启</span>`
           : `<span class="ct-chip">待配置</span>`}
       </div>
+      <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}"${guidanceMode !== "default" || guidanceDirty ? " open" : ""}>
+        <summary class="ct-purpose-guidance-summary">
+          <span>本轮表达指导（round_guidance）</span>
+          <span class="ct-purpose-guidance-pill is-${e(guidanceMode)}">${e(PURPOSE_GUIDANCE_LABELS[guidanceMode])}</span>
+        </summary>
+        <div class="ct-purpose-guidance-body">
+          <label class="ct-purpose-guidance-control">
+            <span>指导模式</span>
+            <select data-field="${e(name)}.guidance_mode" aria-label="${e(label)} 本轮指导模式">
+              ${PURPOSE_GUIDANCE_MODES.map(([modeKey, modeLabel]) =>
+                `<option value="${modeKey}"${guidanceMode === modeKey ? " selected" : ""}>${e(modeLabel)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在 round_guidance 中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
+          ${guidanceMode === "custom" || guidancePrompt ? `<label class="ct-purpose-guidance-prompt">
+            <span>自定义本轮指导<small>最多 2000 字${guidanceMode !== "custom" ? " · 切换为「自定义本轮指导」后生效" : ""}</small></span>
+            <textarea data-field="${e(name)}.guidance_prompt" rows="2" maxlength="2000"
+              placeholder="例如：自然分享一个具体念头即可，不必主动提问或举例。">${e(guidancePrompt)}</textarea>
+          </label>` : ""}
+        </div>
+      </details>
     </article>`;
   }
   function purposeMatches(name) {
@@ -2146,6 +2182,8 @@ window.CompanionContactPage = (() => {
     const followupOn = screenOn && value("screen_glance_followup_enabled") === true;
     const voiceOn = value("voice_action_enabled") === true;
     const pokeOn = value("poke_action_enabled") === true;
+    const reminderVoiceOn = value("reminder_persona_voice_enabled") === true;
+    const reminderFollowupOn = reminderVoiceOn && value("reminder_followup_enabled") === true;
     const judgeOn = value("enable_llm_proactive_persona_judge") === true;
     const balanceOn = value("balance_awareness_enabled") === true;
 
@@ -2235,7 +2273,19 @@ window.CompanionContactPage = (() => {
           srcNumber("appointment_lag_minutes", "约定延后量", "分钟", 0, 180, ""),
           srcNumber("appointment_pre_silence_minutes", "约定前静默", "分钟", 0, 240, "约定前先安静一段，避免连着说两遍。", {span:true}),
         ]},
+        {master:srcToggle("reminder_persona_voice_enabled", "自然人格开口提醒（默认关闭）", "开启后，私聊到期提醒会按角色人格自然开口，进入对话上下文与记忆，并由现有语音策略决定文字或语音。", {master:true}),
+          active:reminderVoiceOn, fields:[
+            srcToggle("reminder_followup_enabled", "未回复温和追催（默认关闭）", "提醒发出后若对方尚未回复，按间隔温和追催；对方回复任意消息立即取消。", {span:true}),
+            srcNumber("reminder_followup_interval_minutes", "追催间隔", "分钟", 3, 120, "未收到回复后等待多久发出下一次追催（3–120 分钟）。", {muted:!reminderFollowupOn}),
+            srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
+          ]},
         {title:"生成方式与历史上下文", active:true, fields:[
+          srcSelect("proactive_expression_style", "主动消息表达风格",
+            [["casual_im","真人随口（推荐）"],["classic_full","经典完整"]],
+            "真人随口允许 5–25 字独立短句、观察碎片与自然陈述收尾，减少铺垫解释和句尾追问；经典完整保留原有较完整展开写法。", {span:true}),
+          srcSelect("proactive_cadence_engine", "主动节奏语义辅助引擎",
+            [["auto_jev","自动优先 Laya JEV（推荐）"],["llm","轻量 LLM 辅助（复用任务路由）"],["rules_only","仅本地规则"]],
+            "在本地防单调规则之上选开场姿态并筛查 AI 模板味。自动模式检测到可用 Laya / JEV 时自动启用，未配置或离线时静默回退本地规则、绝不消耗付费 LLM；轻量 LLM 模式复用「模型与连接 → 任务路由」里的轻量模型。", {span:true}),
           srcSelect("generation_mode", "生成方式", [["single","一次调用"],["two_stage","先规划再写作"]],
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),
           srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, "同一轮中的分段消息会合并计数，并受上下文字数预算约束。"),
@@ -2277,6 +2327,7 @@ window.CompanionContactPage = (() => {
     return `<div class="ct-sources">
       <section class="ct-source-guide"><div><strong>触发条件可在本页直接调整</strong><p>下面每张卡片的开关、时间、来源和阈值会直接写入主动联系设置。感知页提供按职责查看的状态汇总与更细的授权配置，可以从这里跳过去核对，两边不是单一入口。</p></div><div class="ct-source-guide-links">${entries.map(([title, detail, target, icon]) => `<button type="button" class="ct-source-guide-link" data-go="manage" data-manage="perception" data-perception-tab-target="${e(target)}"><span class="ct-src-icon">${icon}</span><span><b>${e(title)}</b><small>${e(detail)}</small></span><span class="ct-source-guide-arrow">查看感知状态 ${ICON.arrow}</span></button>`).join("")}</div></section>
       <div class="ct-source-summary" role="status">${fields} 项触发配置 · ${on}/${toggles} 个开关当前开启</div>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含主动节奏与自评联动）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
       ${groups}<div data-screen-observation></div></div>`;
   }
   function sourceSection(section) {
@@ -2719,6 +2770,8 @@ window.CompanionContactPage = (() => {
     proactive_closing_grace_minutes: "budgets",
     proactive_closing_contacts_threshold: "budgets",
     proactive_share_probability: "budgets",
+    proactive_expression_style: "sources",
+    proactive_cadence_engine: "sources",
     generation_mode: "sources",
   };
   const SECTION_VIEW_MAP = {
@@ -2750,7 +2803,7 @@ window.CompanionContactPage = (() => {
   };
   function viewForField(field = "", section = "") {
     if (field && Object.hasOwn(FIELD_VIEW_OVERRIDES, field)) return FIELD_VIEW_OVERRIDES[field];
-    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until)$/.test(field)) return "purposes";
+    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.test(field)) return "purposes";
     if (section && Object.hasOwn(SECTION_VIEW_MAP, section)) return SECTION_VIEW_MAP[section];
     return "dial";
   }
@@ -2761,7 +2814,8 @@ window.CompanionContactPage = (() => {
     if (section === "web" || section === "selflink") return "explore";
     if (section === "screen" || section === "action") return "screen";
     if (section === "balance") return "balance";
-    if (["appointment", "context", "judgement", "prompts"].includes(section) || field === "generation_mode") return "context";
+    if (["appointment", "context", "judgement", "prompts"].includes(section)
+        || ["generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
     return "";
   }
   function expandContactDetails(node) {
@@ -2793,7 +2847,7 @@ window.CompanionContactPage = (() => {
       const tiers = root.querySelector(".ct-tiers, [data-tier]");
       if (tiers) return tiers;
     }
-    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until)$/.exec(field || "");
+    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.exec(field || "");
     if (purposeMatch) {
       const card = root.querySelector(`[data-purpose="${purposeMatch[1]}"]`);
       if (card) return card;
@@ -3126,6 +3180,9 @@ window.CompanionContactPage = (() => {
     }
     const field = event.target.closest("[data-field]");
     if (field && field.type === "range") changed(event);
+    else if (field && field.tagName === "TEXTAREA" && String(field.dataset.field || "").endsWith(".guidance_prompt")) {
+      set(field.dataset.field, field.value);
+    }
   }
   async function copyTestInstruction(id) {
     const item = TEST_INSTRUCTIONS.find(candidate => candidate.id === id);

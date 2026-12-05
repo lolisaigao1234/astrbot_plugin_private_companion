@@ -298,8 +298,9 @@ class CoreReplyToolExecutor:
                 link(self.runtime, source.reference, response.dependencies, self.tasks.now())
             images = publish_native_images(self.application.messages, invocation.context, source.reference,
                 invocation.descriptor.tool.action, response.images, at=self.tasks.now()) if response.images else []
-            code = (None if response.state == "succeeded" else response.error_code
-                    or ("external_not_started" if response.state == "failed" else "external_result_unknown"))
+            code = response.error_code
+            if code is None and response.state != "succeeded":
+                code = "external_not_started" if response.state == "failed" else "external_result_unknown"
             retry_disposition = response.retry_disposition or retry_disposition_for(code, response.state)
             row.update(state=response.state, effect=response.effect,
                 result={"state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
@@ -343,7 +344,7 @@ class CoreReplyToolExecutor:
                     capability=provider.descriptor.binding.capability,
                     authorizer=_SourceAccess(self.external, provider.descriptor, context), at=self.tasks.now())
             except TaskError as error:
-                return {**result, "material_state": "unavailable", "code": error.code}
+                return {**result, "material_state": "unavailable", "code": result.get("code") or error.code}
             clean = {key: value for key, value in result.items()
                      if not (key in ("code", "retry_disposition") and value is None)}
             clean["ok"] = True
@@ -368,9 +369,9 @@ class CoreReplyToolExecutor:
                 if artifact_ids:
                     clean["artifact_ids"] = artifact_ids
                 clean["status_summary"] = (
-                    f"图片生成成功（共 {image_count} 张），本回执尚未确认投递。请勿重复调用生图工具。"
-                    "用户明确索图且图片符合请求时，请在最终回复前用 send_message_to_user 投递工具给出的缓存原件。"
-                    "仍未投递时，请说明实际原因，避免只回复配文。"
+                    f"图片生成成功（共 {image_count} 张）。请勿重复调用生图工具。"
+                    "若未自动投递且图片符合用户请求，请使用 send_message_to_user 发送工具返回的缓存原件；"
+                    "若已自动投递或无法发送，请结合回执自然回复用户。"
                 )
             return clean
         return result

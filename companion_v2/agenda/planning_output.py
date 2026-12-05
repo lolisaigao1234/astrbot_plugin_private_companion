@@ -4,6 +4,10 @@ from datetime import datetime, timedelta
 import json
 
 from companion_v2.execution.models import TaskError, encode
+from companion_v2.execution.sap_json_repair import (
+    parse_json_value_tolerant,
+    repair_json_text,
+)
 from .calendar import event_data
 from .models import Schedule
 from .planning_config import (
@@ -28,7 +32,7 @@ refine 只输出 {"detail":"指定期次接下来准备怎么做"}，不改时�
 MODE_INSTRUCTIONS = {
     "daily": (
         "当前为短期（当日）规划：在今天剩余时段内，围绕既有中长期节点、进行中的目标/技能和角色日常节奏，"
-        "挑选一两件具体、可落地的小步（如半小时练习、整理一节笔记、安静读几页书或采购休息），"
+        "挑选当前值得做的少量具体事项，"
         "与既有日程错开并留足呼吸与空闲，不把全天排成紧绷流水线。"
     ),
     "horizon": (
@@ -57,10 +61,17 @@ DAILY_DENSITY_INSTRUCTIONS = {
 }
 
 
+DAILY_HISTORY_INSTRUCTION = (
+    "recent_daily_plans 记录过去几天拟安排的事项，执行情况以回执为准。安排可自由取舍的事项时，"
+    "对照近期活动本身及其目的，单纯更换标题或时刻仍算重复。保留明确的作息、习惯、固定安排和有具体下一步的事项；"
+    "近期反复出现的可选事项，如果今天缺少具体理由，就根据当下状态和优先事项换个活动或留空。"
+)
+
+
 def mode_instruction(mode: str, *, density: str = PLANNING_DENSITY_SPARSE) -> str:
     """Return the mode-specific planning prompt note, honoring daily planning density."""
     if mode == "daily":
-        return DAILY_DENSITY_INSTRUCTIONS.get(density, MODE_INSTRUCTIONS["daily"])
+        return DAILY_DENSITY_INSTRUCTIONS.get(density, MODE_INSTRUCTIONS["daily"]) + "\n" + DAILY_HISTORY_INSTRUCTION
     return MODE_INSTRUCTIONS.get(mode, "")
 
 INTERVENTION_INSTRUCTION = (
@@ -72,7 +83,95 @@ INTERVENTION_INSTRUCTION = (
 )
 
 
-def decode(text):
+_DEFAULT_PLANNING_SCHEMA_HINT = {
+    "type": ["object", "array"],
+    "items": {
+        "type": "object",
+        "properties": {
+            "minutes": {"type": "integer"},
+        },
+    },
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "start": {"type": "string"},
+                    "minutes": {"type": "integer"},
+                },
+            },
+        },
+        "detail": {"type": "string"},
+        "changes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "sequence": {"type": "integer"},
+                    "minutes": {"type": "integer"},
+                },
+            },
+        },
+        "outfit_prompt": {"type": "string"},
+        "exploration_queries": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+def planning_schema_hint(mode: str, *, include_outfit: bool = False) -> dict:
+    """Return a lightweight JSON Schema hint for SAP candidate selection and coercion."""
+    if mode == "refine":
+        return {
+            "type": "object",
+            "required": ["detail"],
+            "additionalProperties": False,
+            "properties": {"detail": {"type": "string", "minLength": 1, "maxLength": 4096}},
+        }
+    if mode == "intervention":
+        return {
+            "type": "object",
+            "required": ["changes"],
+            "additionalProperties": False,
+            "properties": {
+                "changes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": {"type": "string"},
+                            "id": {"type": "string"},
+                            "revision": {"type": "integer"},
+                            "sequence": {"type": "integer"},
+                            "start": {"type": "string"},
+                            "minutes": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "detail": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        }
+    properties = {
+        "items": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["items"],
+        "exploration_queries": _DEFAULT_PLANNING_SCHEMA_HINT["properties"]["exploration_queries"],
+    }
+    if include_outfit:
+        properties["outfit_prompt"] = {"type": "string"}
+    return {
+        "type": "object",
+        "required": ["items"],
+        "properties": properties,
+    }
+
+
+def decode(text, *, schema_hint=None):
+    if not isinstance(text, str) or not text.strip():
+        raise TaskError("planning_output_invalid", "planning output is not a complete JSON value")
     value = text.strip()
     if value.startswith("```") and value.endswith("```"):
         if "\n" not in value:
@@ -81,21 +180,23 @@ def decode(text):
     try:
         result = json.loads(value)
     except (ValueError, TypeError) as error:
-        raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        sap = parse_json_value_tolerant(
+            text,
+            schema_hint=_DEFAULT_PLANNING_SCHEMA_HINT if schema_hint is None else schema_hint,
+            allow_truncation_repair=False,
+            reject_duplicate_keys=False,
+            reject_nonfinite=True,
+        )
+        if not sap.ok or type(sap.value) not in (dict, list):
+            raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        if (schema_hint is None and type(sap.value) is dict
+                and not ("items" in sap.value or "changes" in sap.value or set(sap.value) == {"detail"})):
+            raise TaskError("planning_output_invalid", "planning output is not a complete JSON value") from error
+        result = sap.value
     return {"items": result} if type(result) is list else result
 
 
-def _decode_complete_items(text):
-    """Salvage complete items from a response cut off by the output token limit.
-
-    A model that hits ``finish_reason=length`` may still have emitted one or more
-    complete objects inside ``items``.  The trailing object is incomplete, so it
-    is discarded rather than guessed at.  Only daily/horizon plans use this path;
-    refine and intervention are all-or-nothing contracts.
-    """
-    value = text.strip()
-    if value.startswith("```"):
-        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+def _salvage_items_array(value):
     marker = value.find('"items"')
     start = value.find("[", marker if marker >= 0 else 0)
     if start < 0:
@@ -115,6 +216,30 @@ def _decode_complete_items(text):
             break
         items.append(item)
     return {"items": items} if items else None
+
+
+def _decode_complete_items(text):
+    """Salvage complete items from a response cut off by the output token limit.
+
+    A model that hits ``finish_reason=length`` may still have emitted one or more
+    complete objects inside ``items``.  The trailing object is incomplete, so it
+    is discarded rather than guessed at.  Only daily/horizon plans use this path;
+    refine and intervention are all-or-nothing contracts.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    value = text.strip()
+    if value.startswith("```"):
+        value = value.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    salvaged = _salvage_items_array(value)
+    if salvaged is not None:
+        return salvaged
+    brace = min((pos for pos in (value.find("{"), value.find("[")) if pos >= 0), default=-1)
+    tail = value[brace:] if brace >= 0 else value
+    repaired, _, _ = repair_json_text(tail, allow_truncation_repair=False)
+    if repaired:
+        return _salvage_items_array(repaired)
+    return None
 
 
 def _normalize_presence(raw) -> str:
@@ -142,6 +267,23 @@ def _normalize_interruptibility(raw) -> str:
     if cleaned not in INTERRUPTIBILITIES:
         raise ValueError("invalid interruptibility")
     return cleaned
+
+
+def _normalize_location_enum(raw, *, kind: str) -> str:
+    """Accept an optional structured ``room_category`` or ``outing_kind`` enum."""
+    if raw is None:
+        return ""
+    if type(raw) is not str:
+        raise ValueError(f"invalid {kind}")
+    if not raw.strip():
+        return ""
+    from companion_v2.role_work.state.model_wire import normalize_outing_kind, normalize_room_category
+    normalized = (
+        normalize_room_category(raw) if kind == "room_category" else normalize_outing_kind(raw)
+    )
+    if normalized is None:
+        raise ValueError(f"invalid {kind}")
+    return normalized
 
 
 def parse_output(text, job, *, outfit=None, exploration_queries=None):
@@ -176,10 +318,12 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
     for index, item in enumerate(data["items"]):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
-                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence", "interruptibility"}
+                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence", "interruptibility", "room_category", "outing_kind"}
                     or item.get("routine") not in (None, "reading", "writing")):
                 raise ValueError("invalid fields")
             interruptibility = _normalize_interruptibility(item.get("interruptibility"))
+            room_category = _normalize_location_enum(item.get("room_category"), kind="room_category")
+            outing_kind = _normalize_location_enum(item.get("outing_kind"), kind="outing_kind")
             start = datetime.fromisoformat(item["start"])
             if start.tzinfo is None or not job["at"] <= start < job["end"]:
                 raise ValueError("outside the current planning window")
@@ -202,7 +346,9 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
-                **({"interruptibility": interruptibility} if interruptibility else {})}))
+                **({"interruptibility": interruptibility} if interruptibility else {}),
+                **({"room_category": room_category} if room_category else {}),
+                **({"outing_kind": outing_kind} if outing_kind else {})}))
         except (ValueError, TypeError, KeyError, TaskError):
             rejected.append({"index": index, "code": "invalid_plan_item"})
     if data["items"] and not accepted and any(r["code"] != "duplicate_plan" for r in rejected):
@@ -226,9 +372,11 @@ def parse_intervention(data, job):
             action = change["action"]
             if action == "create":
                 if (not {"action", "title", "start", "minutes", "detail"}.issubset(change)
-                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility"}):
+                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility", "room_category", "outing_kind"}):
                     raise ValueError("invalid create fields")
                 interruptibility = _normalize_interruptibility(change.get("interruptibility"))
+                room_category = _normalize_location_enum(change.get("room_category"), kind="room_category")
+                outing_kind = _normalize_location_enum(change.get("outing_kind"), kind="outing_kind")
                 start = datetime.fromisoformat(change["start"])
                 if start.tzinfo is None or not job["at"] <= start < job["end"]:
                     raise ValueError("outside intervention window")
@@ -244,7 +392,9 @@ def parse_intervention(data, job):
                     raise ValueError("duplicate creation")
                 seen.add(signature)
                 accepted.append({"action": "create", "data": event,
-                    **({"interruptibility": interruptibility} if interruptibility else {})})
+                    **({"interruptibility": interruptibility} if interruptibility else {}),
+                    **({"room_category": room_category} if room_category else {}),
+                    **({"outing_kind": outing_kind} if outing_kind else {})})
                 continue
 
             if action not in {"move", "refine", "cancel"}:

@@ -951,16 +951,17 @@ class TogetherActivityMethods:
             if not isinstance(data, dict):
                 continue
             utterance = _single_line(data.get('utterance'), 500)
+            spoken_utterance = _single_line(data.get('spoken_utterance'), 600)
             speak_value = data.get('speak', False)
             speak = speak_value.strip().lower() in {'true', '1', 'yes', 'speak', '开口', '是'} if isinstance(speak_value, str) else bool(speak_value)
             action = 'hangup' if str(data.get('action') or '').strip().lower() == 'hangup' else 'continue'
             if not speak or not utterance:
-                return {'speak': False, 'utterance': '', 'action': 'continue'}
-            return {'speak': True, 'utterance': utterance, 'action': action}
-        return {'speak': False, 'utterance': '', 'action': 'continue'}
+                return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
+            return {'speak': True, 'utterance': utterance, 'spoken_utterance': spoken_utterance, 'action': action}
+        return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
 
     def _extract_call_action(self, room: RoomSession, value: Any) -> tuple[str, str]:
-        text = self._clean_model_text(value)
+        text = self._clean_model_text(value, preserve_voice=room.mode == 'call')
         marker = re.search('\\s*<together-call\\s+action="hangup"\\s+token="([A-Za-z0-9_-]{16,64})"\\s*/>\\s*$', text, flags=re.IGNORECASE)
         supplied_token = marker.group(1) if marker is not None else ''
         visible_source = text[:marker.start()] if marker is not None else text
@@ -970,8 +971,8 @@ class TogetherActivityMethods:
         valid = bool(marker is not None and visible and getattr(self, 'model_hangup_enabled', True) and room.call_active and secrets.compare_digest(supplied_token, room.call_action_token))
         return (visible, 'hangup' if valid else '')
 
-    def _extract_work_state(self, value: Any) -> tuple[str, dict[str, Any]]:
-        text = self._clean_model_text(value)
+    def _extract_work_state(self, value: Any, *, preserve_voice: bool=False) -> tuple[str, dict[str, Any]]:
+        text = self._clean_model_text(value, preserve_voice=preserve_voice)
         marker = re.search('<together-work-state\\b[^>]*>\\s*(\\{.*?\\})\\s*</together-work-state\\s*>', text, flags=re.IGNORECASE | re.DOTALL)
         state: dict[str, Any] = {}
         if marker is not None:
@@ -1017,18 +1018,23 @@ class TogetherActivityMethods:
                 await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
             return False
         voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
-        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy)
+        target_lang = self._effective_room_tts_language(room, policy=voice_policy)
+        source_speech = spoken
+        spoken = await self._prepare_call_spoken_text(room, spoken, target_lang=target_lang, policy=voice_policy)
+        translated_speech = spoken != source_speech
+        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         # Native V2 Together owns provider selection and browser fallback.
         # Speech is kept inside this extension; no external voice facade is
         # consulted on the reply path.
-        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy)
+        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         browser_language = self._companion_tts_browser_language(voice_config)
         timeout_seconds = room.native_v2.tts_timeout_seconds if room.native_v2 is not None else _clamp_int(getattr(self, 'tts_timeout_seconds', 60), 60, 15, 180)
         if provider is None:
             await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
             return bool(action)
         synthesis_started_at = time.perf_counter()
-        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, 'llm_direct' if direct_model_speech else 'plain_reply', len(spoken), len(visible_text), timeout_seconds)
+        text_source = 'llm_direct' if direct_model_speech else 'translated' if translated_speech else 'plain_reply'
+        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s target=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, target_lang or 'auto', text_source, len(spoken), len(visible_text), timeout_seconds)
         await send({'type': 'status', 'state': 'speaking', 'text': '正在说话'})
         try:
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)

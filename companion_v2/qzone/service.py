@@ -33,6 +33,7 @@ from companion_v2.qzone.images import image_batch
 from companion_v2.qzone.agenda_link import (APPLIED, DISMISSED, MAX_PENDING, SuggestionStore)
 from companion_v2.qzone.topics import (AgendaProposal, QzoneScene, QzoneTopic, normalize_scene,
     normalize_topic, topic_spec, validate_confidence)
+from companion_v2.role_work.life import rest_gate
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 
@@ -257,7 +258,10 @@ class QzoneService:
         try:
             return await self.transport.credential()
         except TaskError as error:
-            recoverable = P.missing_credential_reason(str(error)) or error.code == "qzone_credential_missing"
+            recoverable = (
+                P.missing_credential_reason(str(error))
+                or error.code in ("qzone_credential_missing", "qzone_credential_timeout")
+            )
             self._update_state(
                 context,
                 lambda current: note_failure(current, reason=str(error), source="credential", at=at,
@@ -597,10 +601,56 @@ class QzoneService:
         return {"status": "done", "message": "回复已发布", "post_ref": post_ref,
                 "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
 
-    def _life_publish_settings(self, context, at):
+    def role_timezone(self, context, *, rest_settings=None):
+        """Resolve the role's configured IANA timezone from life/rest_gate."""
+        try:
+            rest = rest_settings if rest_settings is not None else rest_gate.read_settings(self.runtime, context)
+            if isinstance(rest, dict):
+                tz_name = str(rest.get("timezone") or rest.get("sleep_timezone") or "").strip()
+            else:
+                tz_name = str(
+                    getattr(rest, "sleep_timezone", "")
+                    or getattr(rest, "timezone", "")
+                    or ""
+                ).strip()
+            return tz_name or rest_gate.DEFAULT_TIMEZONE
+        except Exception:  # noqa: BLE001 - unreadable life settings degrade cleanly to default tz
+            return rest_gate.DEFAULT_TIMEZONE
+
+    def automatic_life_pause_reason(self, context, settings, at, *, timezone_name=None):
+        rest = None
+        if timezone_name:
+            resolved_tz = timezone_name
+        else:
+            try:
+                rest = rest_gate.read_settings(self.runtime, context)
+            except Exception:  # noqa: BLE001
+                rest = None
+            resolved_tz = self.role_timezone(context, rest_settings=rest)
+        pause = life_publish_pause_reason(settings, at, timezone_name=resolved_tz)
+        if pause:
+            return pause
+        if not settings.get("life_publish_respect_sleep", True):
+            return ""
+        if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
+            return "role_sleeping"
+        if rest is None:
+            rest = rest_gate.read_settings(self.runtime, context)
+        rest_sim = (
+            rest.get("enable_rest_reply_simulation", False)
+            if isinstance(rest, dict)
+            else getattr(rest, "enable_rest_reply_simulation", False)
+        )
+        if rest_sim and rest_gate.sleep_context(
+                self.runtime, context, now=at, settings=rest)["resting"]:
+            return "role_sleeping"
+        return ""
+
+    def _life_publish_settings(self, context, at, *, timezone_name=None):
         try:
             settings = self.configuration(context, at)
-            return settings, life_publish_pause_reason(settings, at)
+            return settings, self.automatic_life_pause_reason(
+                context, settings, at, timezone_name=timezone_name)
         except (ConfigurationError, TaskError):
             return {}, "qzone_settings_unavailable"
 
@@ -610,7 +660,8 @@ class QzoneService:
         self._complete(operation, at)
 
     async def publish(self, context, *, text, topic, scene, confidence, topic_confirmed, operation_key,
-                      source_refs=(), agenda_proposal=None, images=(), automatic_life=False):
+                      source_refs=(), agenda_proposal=None, images=(), automatic_life=False,
+                      timezone_name=None):
         """Publish only after a source-guided topic decision has been attached.
 
         Classification is deliberately a contract boundary rather than a local
@@ -620,12 +671,16 @@ class QzoneService:
         """
         at = self.now()
         settings = self._settings_gate(context, at)
-        if automatic_life and (pause := life_publish_pause_reason(settings, at)):
-            return {"status": "skipped", "reason": pause}
+        resolved_tz = timezone_name or await asyncio.to_thread(self.role_timezone, context)
+        if automatic_life:
+            pause = await asyncio.to_thread(
+                self.automatic_life_pause_reason, context, settings, at, timezone_name=resolved_tz)
+            if pause:
+                return {"status": "skipped", "reason": pause}
         self.require_publish_authorization(context)
         images = image_batch(images)
         body = "" if images and isinstance(text, str) and not text.strip() else P.clean_text(
-            text, limit=P.MAX_PUBLISH_CHARS, field="说说正文")
+            text, limit=P.MAX_PUBLISH_CHARS, field="说说正文", allow_newlines=True)
         media_key = digest([body, [image.content_hash for image in images]]) if images else ""
         refs = _source_refs(source_refs)
         try:
@@ -648,7 +703,7 @@ class QzoneService:
                                      or normalized_scene is not QzoneScene.AGENDA):
             raise TaskError("qzone_request_invalid", "日程提案只能随日程场景的求助互动提交")
         state = self.state(context)
-        day = local_day(at)
+        day = local_day(at, timezone_name=resolved_tz)
         if automatic_life and life_publish_daily_limit_reached(state, settings, day=day):
             return {"status": "skipped", "reason": "daily_limit"}
         code, message = topic_reason(state, settings, topic=normalized_topic,
@@ -663,7 +718,8 @@ class QzoneService:
             raise TaskError("qzone_action_blocked", reason)
         credential = await self._credential(context, at)
         if automatic_life and images:
-            _, pause = self._life_publish_settings(context, self.now())
+            _, pause = await asyncio.to_thread(
+                self._life_publish_settings, context, self.now(), timezone_name=resolved_tz)
             if pause:
                 return {"status": "skipped", "reason": pause}
         parameters = {"text": body, "topic": normalized_topic.value, "scene": normalized_scene.value,
@@ -717,8 +773,9 @@ class QzoneService:
         if automatic_life:
             # Credential lookup and image upload can cross a cutoff or local midnight.
             at = self.now()
-            day = local_day(at)
-            settings, pause = self._life_publish_settings(context, at)
+            day = local_day(at, timezone_name=resolved_tz)
+            settings, pause = await asyncio.to_thread(
+                self._life_publish_settings, context, at, timezone_name=resolved_tz)
             if not pause:
                 state = self.state(context)
                 if life_publish_daily_limit_reached(state, settings, day=day):
