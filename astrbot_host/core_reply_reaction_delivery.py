@@ -73,15 +73,17 @@ def prepare_reaction_turn(semantic, context, original, turn_id, *, turn_intent_b
     if semantic is None or original is None:
         return False
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    # Forwarded text is not the sender's own words. An input without own_text carries only its own.
+    own_text = original.own_text if hasattr(original, "own_text") else original.text
     try:
         semantic.reaction_preferences.prepare_native(
-            context, turn_id, event_id=original.event_id, text=original.own_text, at=original.at,
+            context, turn_id, event_id=original.event_id, text=own_text, at=original.at,
             defer_feedback=True, turn_intent_bundle=bundle,
         )
     except TypeError:
         semantic.reaction_preferences.prepare_native(
             context, turn_id, event_id=original.event_id,
-            text=original.own_text, at=original.at,
+            text=own_text, at=original.at,
         )
     if bundle is not None and bundle.is_laya_bundle:
         if bundle.has_head("media_request") and bundle.media_request == "text_only":
