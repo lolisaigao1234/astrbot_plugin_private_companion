@@ -205,6 +205,10 @@ class ConversationMessages:
         self.role_growth_context = role_growth
         self.role_self_review_context = role_self_review
         self.expression_style_context = expression_style
+        # When trailing ``<pc_meta>`` is active, defer regex expression feedback
+        # scoring to post-LLM so playful banter never fires premature strikes or
+        # deletes the pending feedback window before the Main LLM runs.
+        self.trailing_meta_active = True
         self.reference_materials = reference_materials
         self.role_state_context = ConversationStateContext(role_state, calendar=calendar) if role_state is not None else None
         if memory is not None:
@@ -291,7 +295,7 @@ class ConversationMessages:
 
     @outcome
     def accept(self, context: TaskContext, event: InboundConversationEvent, *, role_instruction: str,
-               batch_id: str | None = None) -> str:
+               batch_id: str | None = None, defer_expression_feedback: bool | None = None) -> str:
         if not isinstance(role_instruction, str) or len(role_instruction) > 65536:
             raise ValueError("role instruction must be bounded text")
         # The optional derived decisions stay outside the intake transaction so
@@ -323,7 +327,12 @@ class ConversationMessages:
             record = self._read_source(event.source, context, event.capability, self.tasks.now())
             if record.content_hash != event.input_hash:
                 raise TaskError("message_input_changed", "input hash must match its governed source")
-            if self.expression_style_context is not None:
+            defer_feedback = (
+                bool(getattr(self, "trailing_meta_active", False))
+                if defer_expression_feedback is None
+                else bool(defer_expression_feedback)
+            )
+            if self.expression_style_context is not None and not defer_feedback:
                 connection.execute("SAVEPOINT expression_feedback_intake")
                 try:
                     self.expression_style_context.consume_feedback(connection, context=context,
@@ -712,8 +721,11 @@ class ConversationMessages:
         if any(item.state is ContributionState.READY for item in open_item_materials):
             request = replace(request, instruction=request.instruction + "\n" + OPEN_ITEMS_INSTRUCTION)
         if state_materials:
-            request = replace(request, instruction=request.instruction + "\n" + STATE_INSTRUCTION
-                              + self.role_state_context.instruction(state_materials))
+            from companion_v2.system_prompts.context import SystemPromptContext
+            cycle_guidance = SystemPromptContext(self.runtime).overrides(context).get("reply_cycle")
+            state_base = self.role_state_context.base_instruction(state_materials)
+            request = replace(request, instruction=request.instruction + "\n" + state_base
+                              + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
         if isinstance(saved, dict) and saved.get("busy_delay") is True:
             request = replace(request, instruction=request.instruction + "\n" + BUSY_DELAY_INSTRUCTION)
         if knowledge_materials:

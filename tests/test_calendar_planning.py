@@ -440,6 +440,48 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         report = await app.close()
         self.assertEqual(report.pending_handles, ())
 
+    async def test_automatic_retry_replaces_only_future_daily_plans(self):
+        app, context, _ = await self.ready()
+        for key, hours, planning in (
+            ("already-started", -1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("remaining-plan", 1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("unrelated", 2, {"mode": "horizon", "slot": "horizon:week"}),
+        ):
+            scheduled = Schedule(self.clock.now() + timedelta(hours=hours), "Asia/Shanghai")
+            app.calendar.command(context, identifier=key, action="create", expected_revision=0,
+                                 operation_key=key, data=calendar_data(schedule=json.loads(encode(scheduled))),
+                                 planning=planning)
+        planner = app.calendar_planning
+        instruction = app.state_maintenance.bindings[context.key][1]
+        report = await planner.run(context, instruction, mode="daily", slot="daily:new-settings:retry:5",
+                                   automatic=True)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual((report["saved"], report["replaced"]), (1, 1))
+        self.assertEqual(app.calendar.read(context, "already-started")["state"], "accepted")
+        self.assertEqual(app.calendar.read(context, "remaining-plan")["state"], "cancelled")
+        self.assertEqual(app.calendar.read(context, "unrelated")["state"], "accepted")
+
+    async def test_calendar_timeout_uses_configured_fallback_and_keeps_unknown_usage(self):
+        self.profiles = tuple(replace(profile, default_fallback="backup") if profile.kind == KIND else profile
+                              for profile in self.profiles)
+        self.registry = FieldRegistry(version="planning-tests", fields=configuration_fields(self.profiles))
+        primary = self.providers[0]
+
+        async def time_out(envelope):
+            self.called.append(envelope)
+            raise TimeoutError
+
+        backup = replace(primary, binding=replace(primary.binding, provider="backup"))
+        self.providers = (replace(primary, generate=time_out), backup)
+        app, context, _ = await self.ready()
+        report = await self.plan(app, context)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["saved"], 1)
+        calls = app.gateway.observe(context, report["task_id"]).unwrap()["calls"]
+        self.assertEqual([call["provider"]["provider"] for call in calls], ["primary", "backup"])
+        self.assertEqual(calls[0]["usage_state"], "unknown")
+        self.assertEqual(calls[0]["failure"]["code"], "provider_wait_timed_out")
+
     async def test_concurrent_manual_change_blocks_stale_whole_plan(self):
         app, context, _ = await self.ready()
         entered, release = asyncio.Event(), asyncio.Event()
@@ -629,6 +671,52 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["material"]["confirmed_goals_and_skills"], [])
         self.assertEqual(job["material"]["memories"], [])
         self.assertEqual(job["material"]["planning_scope"], "role")
+
+    async def test_daily_planning_reads_recent_role_plans_by_local_date(self):
+        app, context, manager = await self.ready()
+        zone = ZoneInfo("Asia/Shanghai")
+        self.configure(manager, planning_timezone=zone.key)
+        midnight = datetime(2026, 10, 1, tzinfo=zone)
+        first_day = midnight - timedelta(days=7)
+        self.clock.advance(midnight + timedelta(minutes=30) - self.clock.now())
+
+        def add(key, title, start, *, minutes=30, frequency=Frequency.ONCE, sources=()):
+            schedule = json.loads(encode(Schedule(start, zone.key, frequency)))
+            app.calendar.command(context, identifier=key, action="create", expected_revision=0,
+                operation_key=key, data=calendar_data(title=title, schedule=schedule, duration_minutes=minutes),
+                sources=sources, planning={"mode": "daily"} if frequency is Frequency.ONCE else None)
+
+        for index in range(100):
+            add(f"archived-{index:03}", "很久以前的安排", first_day - timedelta(days=1))
+        add("z-first-day", "第一天的安排", first_day)
+        add("before-window", "窗口开始前的安排", first_day - timedelta(microseconds=1))
+        add("previous-day", "前一天的安排", midnight - timedelta(minutes=20))
+        add("today", "跨过当前时刻的安排", midnight, minutes=60)
+        add("recurring", "固定的角色习惯", first_day - timedelta(days=30), frequency=Frequency.DAILY)
+        add("next-day", "未来的安排", midnight + timedelta(days=1))
+        add("private-recent", "带私聊材料的历史计划", midnight - timedelta(minutes=45),
+            sources=(self.source(app, context, "recent-plan-evidence"),))
+        add("skipped", "已跳过的安排", midnight - timedelta(minutes=80))
+        app.calendar.command(context, identifier="skipped", action="exception", expected_revision=1,
+            operation_key="skip-occurrence", data={"sequence": 0, "start": None})
+
+        planner = app.calendar_planning
+        instruction = app.state_maintenance.bindings[context.key][1]
+        job = capture(planner, context, instruction, "daily", "recent-role-plans", role_global=True)
+        material = job["material"]
+        self.assertEqual([(item["date"], item["title"]) for item in material["recent_daily_plans"]], [
+            ("2026-09-30", "前一天的安排"),
+            ("2026-09-24", "第一天的安排"),
+        ])
+        self.assertEqual({item["id"] for item in material["calendar"]}, {"today", "recurring", "next-day"})
+        self.assertEqual(job["sources"], ())
+        validate(planner, job, self.clock.now())
+
+        app.calendar.command(context, identifier="previous-day", action="cancel", expected_revision=1,
+            operation_key="cancel-recent-plan")
+        with self.assertRaises(TaskError) as error:
+            validate(planner, job, self.clock.now())
+        self.assertEqual(error.exception.code, "planning_calendar_changed")
 
     async def test_planning_material_injects_role_state_and_mode_specific_instruction(self):
         app, context, manager = await self.ready()

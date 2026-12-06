@@ -450,8 +450,8 @@ class TelegramQuoteTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
         manager = plugin._private_debounce_manager()
         ready = asyncio.Event()
         reserve = manager.reserve
-        def record(key, event, text):
-            reservation = reserve(key, event, text)
+        def record(key, event, text, **kwargs):
+            reservation = reserve(key, event, text, **kwargs)
             if event is second:
                 ready.set()
             return reservation

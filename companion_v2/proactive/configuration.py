@@ -12,6 +12,8 @@ from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, FieldRegistry, ValueKind
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
+from .cadence import (DEFAULT_CADENCE_ENGINE, DEFAULT_EXPRESSION_STYLE,
+                      normalize_cadence_engine, normalize_expression_style)
 from .news_sources import NewsSource, SOURCE_KINDS, news_uid, news_url
 from .prompt_templates import PROMPT_DEFAULTS, checked_template
 from .rhythm_configuration import (
@@ -32,6 +34,8 @@ LAYERS = (ConfigLayer.INSTALLATION, ConfigLayer.ROLE, ConfigLayer.RELATIONSHIP, 
 WINDOW_QUOTA_FIELDS = frozenset({"max_contacts_24h"})
 DEDUP_POLICIES = frozenset({"semantic", "event_anchor", "event_revision", "conversation_anchor",
                            "daily_slot", "content_fingerprint", "life_event"})
+PURPOSE_GUIDANCE_MODES = frozenset({"default", "custom", "off"})
+MAX_PURPOSE_GUIDANCE_CHARS = 2000
 # T38: the V1 hourly activity curve, one weight per local hour. A wrong length
 # falls back to this curve, a single unusable value falls back to 1.0 for that
 # hour, and every weight stays inside the same bounds V1 clamped to.
@@ -185,6 +189,10 @@ class ContactField(FieldDefinition):
                 return intensity_preset(value)
             if self.field_id.endswith(".generation_mode") and value not in ("single", "two_stage"):
                 raise ValueError("generation mode must be single or two_stage")
+            if self.field_id.endswith(".proactive_expression_style"):
+                return normalize_expression_style(value)
+            if self.field_id.endswith(".proactive_cadence_engine"):
+                return normalize_cadence_engine(value)
             if self.field_id.endswith(".proactive_hour_activity_curve"):
                 return curve_text(value)
             if self.field_id.endswith(tuple(".greeting_" + name + "_window" for name in ANCHOR_WINDOW_NAMES)):
@@ -217,6 +225,15 @@ class ContactField(FieldDefinition):
             if self.field_id.endswith(".web_exploration_interests"):
                 if len(value) > 512 or any(ord(character) < 32 and character not in "\t\n\r" for character in value):
                     raise ValueError("web exploration interests are too long or contain control characters")
+            if self.field_id.endswith(".guidance_mode"):
+                if value not in PURPOSE_GUIDANCE_MODES:
+                    raise ValueError("purpose guidance mode must be default, custom or off")
+            if self.field_id.endswith(".guidance_prompt"):
+                value = value.replace("\r\n", "\n").replace("\r", "\n")
+                if len(value) > MAX_PURPOSE_GUIDANCE_CHARS or any(
+                        ord(character) < 32 and character not in "\t\n\r" for character in value):
+                    raise ValueError("purpose guidance prompt is too long or contains control characters")
+                return value
             prompt_field = self.field_id.removeprefix(GROUP + ".")
             if prompt_field in PROMPT_DEFAULTS:
                 value = checked_template(prompt_field, value)
@@ -230,6 +247,8 @@ class ContactField(FieldDefinition):
 def configuration_fields():
     defaults = {"enabled": False, "pause_until": "", "note": "", "style_prompt": "",
                 "generation_mode": "single", "quiet_enabled": False,
+                "proactive_expression_style": DEFAULT_EXPRESSION_STYLE,
+                "proactive_cadence_engine": DEFAULT_CADENCE_ENGINE,
                 "quiet_start": "23:00", "quiet_end": "07:00", "quiet_timezone": "Asia/Shanghai",
                 "meal_checkin_enabled": False, "meal_lunch_time": "12:00", "meal_dinner_time": "18:00",
                 "date_checkin_enabled": False, "date_checkin_time": "09:00", "important_dates": "[]",
@@ -281,10 +300,19 @@ def configuration_fields():
                 "wake_morning_end": "11:30",
                 # Appointment execution (T39) and the post-draft persona judge (T41).
                 "enable_llm_proactive_persona_judge": False,
-                "proactive_persona_judge_exempt_purposes": ""}
+                "proactive_persona_judge_exempt_purposes": "",
+                # Natural persona-voiced reminders and bounded unreplied follow-ups (both default off).
+                "reminder_persona_voice_enabled": False,
+                "reminder_followup_enabled": False}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:
-        defaults.update({purpose + ".enabled": True, purpose + ".weight": 1.0, purpose + ".pause_until": ""})
+        defaults.update({
+            purpose + ".enabled": True,
+            purpose + ".weight": 1.0,
+            purpose + ".pause_until": "",
+            purpose + ".guidance_mode": "default",
+            purpose + ".guidance_prompt": "",
+        })
     fields = tuple(ContactField(GROUP + "." + name, GROUP, GROUP,
         ValueKind.BOOLEAN if type(value) is bool else ValueKind.WEIGHT if type(value) is float else ValueKind.TEXT,
         value, layers=LAYERS, apply_mode=ApplyMode.IMMEDIATE, owner_id=GROUP) for name, value in defaults.items())
@@ -349,6 +377,8 @@ def configuration_fields():
             ("appointment_lead_minutes", 30, 0, 240),
             ("appointment_lag_minutes", 0, 0, 180),
             ("appointment_pre_silence_minutes", 20, 0, 240),
+            ("reminder_followup_interval_minutes", 10, 3, 120),
+            ("reminder_followup_max_count", 2, 1, 5),
             ("proactive_persona_judge_threshold", 62, 0, 100),
             ("proactive_persona_judge_cache_minutes", 180, 0, 720),
             # T43 morning chain: one wake-up confirmation at most, bounded window.
@@ -364,7 +394,7 @@ def configuration_fields():
             ("generation_history_limit", 8, 0, 64),
             ("history_max_chars", 8192, 0, 8192),
             ("planning_history_material_limit", 3, 0, 24),
-            ("writing_history_material_limit", 2, 0, 24),
+            ("writing_history_material_limit", 5, 0, 24),
             ("official_alert_poll_minutes", 5, 1, 1440),
             ("weather_sample_minutes", 60, 10, 1440))) + (ContactField(
         GROUP + ".unanswered_max_interval_multiplier", GROUP, GROUP, ValueKind.WEIGHT, 2.2,
@@ -394,6 +424,46 @@ def with_contact_fields(registry):
 def target_for(context):
     return ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW, context.role_binding.role,
                         context.scope, subject=context.actor.subject)
+
+
+REMINDER_VOICE_DEFAULTS = MappingProxyType({
+    "reminder_persona_voice_enabled": False,
+    "reminder_followup_enabled": False,
+    "reminder_followup_interval_minutes": 10,
+    "reminder_followup_max_count": 2,
+})
+
+
+def read_reminder_voice_settings(configuration, context, observed_at):
+    """Read effective reminder persona-voice and follow-up settings for a private window.
+
+    Returns default-OFF values whenever configuration is absent, scope is not a
+    resolved private window, or the proactive contact group is unavailable.
+    """
+    defaults = dict(REMINDER_VOICE_DEFAULTS)
+    if (configuration is None or context is None
+            or context.scope.kind is not ScopeKind.PRIVATE or not context.scope.is_resolved):
+        return defaults
+    try:
+        snapshot = configuration.read(
+            context.actor, target=target_for(context), group_id=GROUP,
+            observed_at=normalize_utc(observed_at, field="reminder voice settings time"),
+        )
+        if snapshot.failure is not None:
+            return defaults
+        values = snapshot.unwrap().values
+        persona_enabled = bool(values.get(GROUP + ".reminder_persona_voice_enabled", False))
+        followup_enabled = persona_enabled and bool(values.get(GROUP + ".reminder_followup_enabled", False))
+        interval = values.get(GROUP + ".reminder_followup_interval_minutes", 10)
+        max_count = values.get(GROUP + ".reminder_followup_max_count", 2)
+        return {
+            "reminder_persona_voice_enabled": persona_enabled,
+            "reminder_followup_enabled": followup_enabled,
+            "reminder_followup_interval_minutes": interval if type(interval) is int and 3 <= interval <= 120 else 10,
+            "reminder_followup_max_count": max_count if type(max_count) is int and 1 <= max_count <= 5 else 2,
+        }
+    except (ConfigurationError, KeyError, TypeError, ValueError, AttributeError):
+        return defaults
 
 
 class ContactConfigurationOwner(SparseConfigurationOwner):

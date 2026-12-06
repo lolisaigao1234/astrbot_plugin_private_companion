@@ -29,6 +29,7 @@ DEDUP_EVENT_POLICY = (
     ("date_event", "daily_slot"), ("meal_event", "daily_slot"),
     ("news_event", "content_fingerprint"), ("balance_event", "event_anchor"),
     ("reality_location_event", "event_revision"),
+    ("reminder_voice_event", "event_anchor"),
 )
 
 
@@ -42,6 +43,13 @@ class ContactPreferences:
     def __post_init__(self):
         object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
 
+    def master_disabled(self) -> bool:
+        """Whether proactive contact's master ``enabled`` switch is off in any effective layer."""
+        return any(
+            values is not None and values.get("enabled") is False
+            for values in (self.values, self.local_values)
+        )
+
     def automatic_reason(self):
         for values in (self.values, self.local_values):
             if values is None:
@@ -51,6 +59,12 @@ class ContactPreferences:
             if values.get("automatic_enabled") is False:
                 return "contact_automatic_disabled"
         return None
+
+    def kill_switch_reason(self):
+        """Non-None reason whenever either the master switch or automatic scheduling is disabled."""
+        if self.master_disabled():
+            return "proactive_disabled"
+        return self.automatic_reason()
 
     def reason(self, purpose, *, ignore_time_restrictions=False, ignore_master_switch=False):
         if purpose not in PURPOSES:

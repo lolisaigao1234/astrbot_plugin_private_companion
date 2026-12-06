@@ -10,7 +10,13 @@ import regex
 
 from . import humanized_expression
 from .segment_control import control_token_ranges, protected_ranges
-from .voice_markup import VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN
+from .voice_markup import (
+    VOICE_PROTOCOL_GT,
+    VOICE_PROTOCOL_LT,
+    VOICE_TAG_NAME_PATTERN,
+    canonical_voice_tag,
+    extract_voice_language,
+)
 
 
 MAX_TEXT = 65536
@@ -19,8 +25,12 @@ REGEX_SECONDS = 0.05
 _PROTOCOL_LT = VOICE_PROTOCOL_LT
 _PROTOCOL_GT = VOICE_PROTOCOL_GT
 REACTION_EXPRESSION_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reaction[\s._-]*expression"
+TRAILING_META_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*meta"
 CLOSING_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*closing"
 BOUNDARY_FLAG_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*(?:boundary|harassment)[\s._-]*flag"
+_TRAILING_META_SELF_CLOSING = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^<>]*?/\s*{_PROTOCOL_GT}"
+)
 _CLOSING_PROTOCOL_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{CLOSING_TAG_NAME}\b[^>]*?/?\s*{_PROTOCOL_GT}"
     rf"(?:\s*{_PROTOCOL_LT}\s*/\s*{CLOSING_TAG_NAME}\s*{_PROTOCOL_GT})?"
@@ -51,14 +61,6 @@ _REACTION_EXPRESSION_TAG = re.compile(
 )
 _REACTION_EXPRESSION_BARE_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{REACTION_EXPRESSION_TAG_NAME}\b(?![^>]*>)"
-)
-_REACTION_EXPRESSION_OPEN_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*{REACTION_EXPRESSION_TAG_NAME}\b[^>]*?{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
-)
-_REACTION_EXPRESSION_CLOSE_PROTOCOL = regex.compile(
-    rf"{_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{_PROTOCOL_GT}",
-    regex.IGNORECASE | regex.DOTALL,
 )
 # A provider that cannot parse a tool call returns it as completion text.
 # DeepSeek's DSML envelope is the shape observed in a group turn:
@@ -233,6 +235,7 @@ _CONTROL_ESCAPED_LT = r"(?:&lt;|&#0*60;|&#x0*3c;)"
 _CONTROL_ESCAPED_GT = r"(?:&gt;|&#0*62;|&#x0*3e;)"
 _CONTROL_TAG_SPECS = (
     ("pc_reaction_expression", True, ()),
+    ("pc_meta", True, ()),
     ("pc_member_safety", True, ()),
     ("personality_sync", True, ()),
     ("tts", False, ("pc_tts",)),
@@ -265,6 +268,8 @@ _CONTROL_TAG_NAMES = tuple(
 
 def _control_family_pattern(name, aliases):
     """The tolerant name spelling accepted for one registered family."""
+    if name == "pc_meta":
+        return TRAILING_META_TAG_NAME
     if name == "pc_reaction_expression":
         return REACTION_EXPRESSION_TAG_NAME
     if name == "tts":
@@ -533,20 +538,24 @@ def _clean_control_segment(segment, rules, *, truncate):
     for _pass in range(2):
         before = segment
         for _name, patterns in rules:
-            if patterns["probe"].search(segment) is None:
+            has_probe = patterns["probe"].search(segment) is not None
+            has_bare = patterns["bare_open"] is not None and patterns["bare_open"].search(segment) is not None
+            if not has_probe and not has_bare:
                 continue
-            if _may_have_control_pair(segment, patterns):
-                for pair, close_probe in zip(patterns["pairs"], patterns["pair_probes"]):
-                    if close_probe.search(segment) is not None:
-                        segment = pair.sub("", segment)
-            # With any closing tag present, never truncate: an oversized or
-            # malformed pair must not silently consume the user's prose.
-            if truncate and patterns["truncated"] and patterns["any_close"].search(segment) is None:
-                for pattern in patterns["truncated"]:
-                    segment = pattern.sub("", segment)
+            if has_probe:
+                if _may_have_control_pair(segment, patterns):
+                    for pair, close_probe in zip(patterns["pairs"], patterns["pair_probes"]):
+                        if close_probe.search(segment) is not None:
+                            segment = pair.sub("", segment)
+                # With any closing tag present, never truncate: an oversized or
+                # malformed pair must not silently consume the user's prose.
+                if truncate and patterns["truncated"] and patterns["any_close"].search(segment) is None:
+                    for pattern in patterns["truncated"]:
+                        segment = pattern.sub("", segment)
             if patterns["bare_open"] is not None:
                 segment = patterns["bare_open"].sub("", segment)
-            segment = _drop_excess_control_closes(segment, patterns)
+            if has_probe:
+                segment = _drop_excess_control_closes(segment, patterns)
         if segment == before:
             break
     return segment
@@ -649,11 +658,49 @@ def unwrap_text_emit_calls(text):
 
 
 def has_closing_tag(text):
-    """Return True when prose outside markdown code carries a model-authored <pc_closing/> tag."""
+    """Return True when prose outside markdown code carries <pc_closing/> or <pc_meta> closing=true."""
     if type(text) is not str or not text:
         return False
     masked, _restore = _mask_control_code_spans(text)
-    return _CLOSING_PROTOCOL_TAG.search(masked) is not None
+    if _CLOSING_PROTOCOL_TAG.search(masked) is not None:
+        return True
+    if "meta" in masked.casefold():
+        from .trailing_meta import extract_trailing_meta
+        _, meta = extract_trailing_meta(text)
+        return meta.closing is True
+    return False
+
+
+def strip_trailing_meta_protocol(text):
+    """Strip invisible <pc_meta>...</pc_meta> (and self-closing <pc_meta/>) outside code spans."""
+    if type(text) is not str or not text:
+        return text
+    if "meta" not in text.casefold():
+        return text
+    cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reaction_expression", "pc_member_safety",
+                                                         "personality_sync", "thinking", "system_reminder",
+                                                         "think", "timer", "private_companion_context",
+                                                         "core_memory", "reference_data"))
+    masked, restore = _mask_control_code_spans(cleaned)
+    if _TRAILING_META_SELF_CLOSING.search(masked) is not None:
+        cleaned = _restore_control_code_spans(_TRAILING_META_SELF_CLOSING.sub("", masked), restore)
+    return cleaned
+
+
+def has_internal_trailing_protocol(text):
+    """Fast check for invisible trailing protocol markers in plain reply text."""
+    if type(text) is not str or not text:
+        return False
+    folded = text.casefold()
+    if "pc" not in folded:
+        return False
+    return (
+        "meta" in folded
+        or ("reaction" in folded and "expression" in folded)
+        or "closing" in folded
+        or "boundary" in folded
+        or "harassment" in folded
+    )
 
 
 def strip_closing_protocol(text):
@@ -716,6 +763,7 @@ def strip_internal_expression_protocol(text):
             lambda match: match[0] if any(start < match.end() and match.start() < end
                                         for start, end in literals) else "", text)
     cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
+    cleaned = strip_trailing_meta_protocol(cleaned)
     return strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
 
 
@@ -726,56 +774,259 @@ def _partial_protocol_match(pattern, text):
     return match
 
 
-class InternalExpressionProtocolFilter:
-    """Remove internal reaction tags even when a native stream splits them."""
+_STREAM_META_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*meta"
+_STREAM_MEMBER_SAFETY_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*member[\s._-]*safety"
+_STREAM_PERSONALITY_SYNC_TAG_NAME = r"personality[\s._-]*sync"
+_STREAM_CONTROL_TAG_NAME = (
+    rf"(?:{REACTION_EXPRESSION_TAG_NAME}"
+    rf"|{CLOSING_TAG_NAME}"
+    rf"|{BOUNDARY_FLAG_TAG_NAME}"
+    rf"|{VOICE_TAG_NAME_PATTERN}"
+    rf"|{_STREAM_META_TAG_NAME}"
+    rf"|{_STREAM_MEMBER_SAFETY_TAG_NAME}"
+    rf"|{_STREAM_PERSONALITY_SYNC_TAG_NAME}"
+    rf"|thinking|think"
+    rf"|system_reminder|timer|private_companion_context|core_memory|reference_data"
+    rf"|(?:pc_|private_companion_(?!split(?![A-Za-z0-9_-])))[A-Za-z0-9_-]+)"
+)
+_STREAM_CONTROL_TAG_PROTOCOL = regex.compile(
+    rf"(?<!<){_PROTOCOL_LT}\s*(?P<close>/)?\s*(?P<name>{_STREAM_CONTROL_TAG_NAME})"
+    rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>]*?)(?P<self>/)?\s*{_PROTOCOL_GT}",
+    regex.IGNORECASE | regex.DOTALL,
+)
+_STREAM_TRUNCATED_CONTROL_HEAD = re.compile(
+    rf"(?is)^(?<!<){_PROTOCOL_LT}\s*/?\s*"
+    r"(?:p(?:[\s._-]*c|ersonality|rivate_companion)|th(?:i|$)|tt(?:s|$)"
+    r"|system_reminder|timer|core_memory|reference_data)",
+)
+_STREAM_STYLE_SING = re.compile(
+    r"""(?:^|\s)style\s*=\s*(?:"sing"|'sing'|sing(?:\s|$|/))""",
+    re.IGNORECASE,
+)
 
-    def __init__(self):
+
+@lru_cache(maxsize=64)
+def _stream_close_pattern(family_pattern):
+    return regex.compile(
+        rf"{_PROTOCOL_LT}\s*/\s*(?:{family_pattern})\s*{_PROTOCOL_GT}",
+        regex.IGNORECASE | regex.DOTALL,
+    )
+
+
+def _classify_stream_tag(raw_name):
+    """Return ``(kind, canonical_name, close_family_pattern)`` for a matched stream tag.
+
+    ``kind`` is one of:
+    - ``"voice"``: wrapper-only tag (strip open/close tags, preserve inner prose
+      and track authored speech spans for incremental TTS).
+    - ``"closing"``: self-contained tag (strip tag immediately; never enters block).
+    - ``"boundary_flag"``: self-closing or paired opaque block.
+    - ``"block"``: opaque paired control block (strip open tag, payload and close tag).
+    """
+    normalized = re.sub(r"[\s._-]+", "", str(raw_name or "").casefold())
+    if canonical_voice_tag(raw_name) in {"pc_tts", "tts"}:
+        return "voice", "pc_tts", VOICE_TAG_NAME_PATTERN
+    if normalized in {"pcclosing", "pccclosing"}:
+        return "closing", "pc_closing", CLOSING_TAG_NAME
+    if normalized in {"pcboundaryflag", "pccboundaryflag", "pcharassmentflag", "pccharassmentflag"}:
+        return "boundary_flag", "pc_boundary_flag", BOUNDARY_FLAG_TAG_NAME
+    if normalized in {"pcreactionexpression", "pccreactionexpression"}:
+        return "block", "pc_reaction_expression", REACTION_EXPRESSION_TAG_NAME
+    if normalized in {"pcmeta", "pccmeta"}:
+        return "block", "pc_meta", _STREAM_META_TAG_NAME
+    if normalized in {"pcmembersafety", "pccmembersafety"}:
+        return "block", "pc_member_safety", _STREAM_MEMBER_SAFETY_TAG_NAME
+    if normalized == "personalitysync":
+        return "block", "personality_sync", _STREAM_PERSONALITY_SYNC_TAG_NAME
+    lowered = str(raw_name or "").casefold()
+    if lowered in {"think", "thinking", "system_reminder", "timer",
+                   "private_companion_context", "core_memory", "reference_data"}:
+        return "block", lowered, regex.escape(lowered)
+    return "block", lowered, regex.escape(lowered)
+
+
+class InternalExpressionProtocolFilter:
+    """Zero-leak streaming state machine for internal control tags across chunk boundaries.
+
+    Holds partial tag prefixes across arbitrary chunk splits so opaque control
+    blocks (``<pc_meta>``, ``<pc_reaction_expression>``, ``<pc_member_safety>``,
+    ``<personality_sync>``, ``<think>``/``<thinking>``, ``<pc_boundary_flag>``,
+    and unknown ``pc_*`` blocks), self-closing markers (``<pc_closing/>``,
+    ``<pc_boundary_flag .../>``), and voice wrappers (``<pc_tts>``/``</pc_tts>``)
+    never leak partial fragments while visible prose flushes immediately.
+    """
+
+    def __init__(self, *, on_block=None, preserve_voice_tags=False):
         self._pending = ""
         self._inside_block = False
+        self._block_name = ""
+        self._block_attrs = ""
+        self._block_open_raw = ""
+        self._block_close_pattern = None
+        self._on_block = on_block
+        self._preserve_voice_tags = bool(preserve_voice_tags)
+        self._visible_chunks = []
+        self._visible_len = 0
+        self._voice_open = None
+        self._voice_spans = []
+        self._voice_singing = False
+
+    def _emit_visible(self, visible_out, text):
+        if not text:
+            return
+        visible_out.append(text)
+        self._visible_chunks.append(text)
+        self._visible_len += len(text)
+        if self._voice_open is not None:
+            self._voice_open["chunks"].append(text)
+
+    def _close_active_voice(self):
+        if self._voice_open is None:
+            return
+        spoken = "".join(self._voice_open["chunks"])
+        if spoken.strip():
+            self._voice_spans.append((
+                self._voice_open["start"],
+                spoken,
+                self._voice_open["lang"],
+                self._voice_open["singing"],
+            ))
+            if self._voice_open["singing"]:
+                self._voice_singing = True
+        self._voice_open = None
+
+    def _notify_block(self, canonical, attrs, body, raw):
+        if callable(self._on_block):
+            try:
+                self._on_block(canonical, attrs, body, raw)
+            except Exception:
+                pass
+
+    @property
+    def visible_text(self):
+        """All clean visible text emitted so far."""
+        return "".join(self._visible_chunks)
+
+    @property
+    def voice_singing(self):
+        """Whether any parsed voice wrapper requested singing style."""
+        return bool(self._voice_singing or (self._voice_open and self._voice_open.get("singing")))
+
+    def voice_spans(self):
+        """Completed and currently open ``(offset, text, lang, singing)`` voice spans."""
+        spans = list(self._voice_spans)
+        if self._voice_open is not None:
+            spoken = "".join(self._voice_open["chunks"])
+            if spoken.strip():
+                spans.append((
+                    self._voice_open["start"],
+                    spoken,
+                    self._voice_open["lang"],
+                    self._voice_open["singing"],
+                ))
+        return tuple(spans)
 
     def feed(self, text):
-        if type(text) is not str:
+        if type(text) is not str or not text:
             return ""
         buffer = self._pending + text
         self._pending = ""
         visible = []
         while buffer:
             if self._inside_block:
-                closing = _partial_protocol_match(_REACTION_EXPRESSION_CLOSE_PROTOCOL, buffer)
+                closing = _partial_protocol_match(self._block_close_pattern, buffer)
                 if closing is None or closing.partial:
                     # Keep the payload too: an unfinished block may contain a
                     # delivery sentinel that must be recovered by finish().
                     self._pending = buffer
                     break
+                body = buffer[:closing.start()]
+                raw_block = self._block_open_raw + buffer[:closing.end()]
+                canonical, attrs = self._block_name, self._block_attrs
                 buffer = buffer[closing.end():]
                 self._inside_block = False
+                self._block_name = ""
+                self._block_attrs = ""
+                self._block_open_raw = ""
+                self._block_close_pattern = None
+                self._notify_block(canonical, attrs, body, raw_block)
                 continue
 
-            opening = _partial_protocol_match(_REACTION_EXPRESSION_OPEN_PROTOCOL, buffer)
-            closing = _partial_protocol_match(_REACTION_EXPRESSION_CLOSE_PROTOCOL, buffer)
-            matches = [(match.start(), kind, match) for kind, match in
-                       (("open", opening), ("close", closing)) if match is not None]
-            if not matches:
-                visible.append(buffer)
+            match = _partial_protocol_match(_STREAM_CONTROL_TAG_PROTOCOL, buffer)
+            if match is None:
+                self._emit_visible(visible, buffer)
                 break
-            _, kind, match = min(matches, key=lambda item: item[0])
-            visible.append(buffer[:match.start()])
+            self._emit_visible(visible, buffer[:match.start()])
             if match.partial:
                 self._pending = buffer[match.start():]
                 break
+            raw_tag = match.group(0)
+            is_close = bool(match.group("close"))
+            is_self = bool(match.group("self"))
+            raw_name = match.group("name") or ""
+            attrs = match.group("attrs") or ""
+            kind, canonical, close_family = _classify_stream_tag(raw_name)
             buffer = buffer[match.end():]
-            self._inside_block = kind == "open"
+
+            if kind == "voice":
+                if self._preserve_voice_tags:
+                    self._emit_visible(visible, raw_tag)
+                elif is_close:
+                    self._close_active_voice()
+                elif not is_self:
+                    self._close_active_voice()
+                    self._voice_open = {
+                        "start": self._visible_len,
+                        "lang": extract_voice_language(attrs),
+                        "singing": bool(_STREAM_STYLE_SING.search(attrs)),
+                        "chunks": [],
+                    }
+                continue
+
+            if kind == "closing":
+                if not is_close:
+                    self._notify_block(canonical, attrs, "", raw_tag)
+                continue
+
+            if is_close:
+                # Stray orphan closing tag outside a block: drop silently.
+                continue
+
+            if is_self:
+                self._notify_block(canonical, attrs, "", raw_tag)
+                continue
+
+            self._inside_block = True
+            self._block_name = canonical
+            self._block_attrs = attrs
+            self._block_open_raw = raw_tag
+            self._block_close_pattern = _stream_close_pattern(close_family)
         return "".join(visible)
 
     def finish(self):
-        """End the stream, preserving only sentinels trapped in a broken tail."""
+        """End the stream, preserving sentinels trapped in an unclosed protocol tail."""
         pending = self._pending
+        inside_block = self._inside_block
         self._pending = ""
         self._inside_block = False
+        self._block_name = ""
+        self._block_attrs = ""
+        self._block_open_raw = ""
+        self._block_close_pattern = None
+        self._close_active_voice()
         if not pending:
             return ""
+        if not inside_block and _STREAM_TRUNCATED_CONTROL_HEAD.match(pending) is None:
+            # Trailing plain text such as a bare "<" at EOF is not a control tag.
+            self._visible_chunks.append(pending)
+            self._visible_len += len(pending)
+            return pending
         match = re.search(_CONTROL_SENTINEL_START, pending)
-        return pending[match.start():] if match is not None else ""
+        recovered = pending[match.start():] if match is not None else ""
+        if recovered:
+            self._visible_chunks.append(recovered)
+            self._visible_len += len(recovered)
+        return recovered
 
 
 _CLEANUP_SCOPE_ALIASES = {

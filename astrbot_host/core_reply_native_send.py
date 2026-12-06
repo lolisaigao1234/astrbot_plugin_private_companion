@@ -62,6 +62,20 @@ class _CurrentReplyContext:
             await author_core_voice_message(tool._event, message_chain)
             from .core_reply_voice import capture_core_voice_message
             message_chain = capture_core_voice_message(tool._event, message_chain)
+        from .core_reply_image_review_gate import enforce_group_image_review_gate
+        gate_outcome = await enforce_group_image_review_gate(
+            tool._event,
+            message_chain,
+            source="send_message_to_user",
+            sender_context=self._original,
+        )
+        if gate_outcome.blocked_count > 0:
+            if gate_outcome.message is None:
+                raise TaskError(
+                    "group_image_review_blocked",
+                    gate_outcome.notice or "群聊图片安全审核未通过，已拦截该图片发送。",
+                )
+            message_chain = gate_outcome.message
         voice_source = message_chain.get_plain_text()
         message_chain = present_core_reply_message(tool._event, message_chain)
         if message_chain is None:
@@ -180,7 +194,12 @@ class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
     def __init__(self, original, event, state, submit):
-        description = (original.description + "\n发送成功后，最终回复不要复述已送达的正文或语音；只补充尚未发送的新内容。")
+        description = original.description
+        if state["prepared"].get("channel") == "group":
+            description += ("\n日常聊天与纯文字解释直接写在最终回复。"
+                            "需要投递媒体或单独发送进度时，可使用此工具。")
+        description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
+                        "已经答完整时可以直接结束，避免换几个字再说一遍。")
         super().__init__(name=original.name, description=description,
                          parameters=deepcopy(original.parameters), active=original.active,
                          handler_module_path=original.handler_module_path)

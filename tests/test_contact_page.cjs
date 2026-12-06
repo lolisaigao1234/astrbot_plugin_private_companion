@@ -600,13 +600,21 @@ const CONTACT_FIELDS = {
     "wake_morning_start", "wake_require_device_evidence",
   ],
   purposes: [
-    "affection.enabled", "affection.weight", "care.enabled", "care.weight", "chat.enabled",
-    "chat.weight", "creation.enabled", "creation.weight", "environment.enabled",
-    "environment.weight", "followup.enabled", "followup.weight", "greeting.enabled",
-    "greeting.weight", "invitation.enabled", "invitation.weight", "life.enabled",
-    "life.weight", "meal.enabled", "meal.weight", "news.enabled", "news.weight",
-    "play.enabled", "play.weight", "reminder.enabled", "reminder.weight", "repair.enabled",
-    "repair.weight", "screen.enabled", "screen.weight",
+    "affection.enabled", "affection.guidance_mode", "affection.weight",
+    "care.enabled", "care.guidance_mode", "care.weight",
+    "chat.enabled", "chat.guidance_mode", "chat.weight",
+    "creation.enabled", "creation.guidance_mode", "creation.weight",
+    "environment.enabled", "environment.guidance_mode", "environment.weight",
+    "followup.enabled", "followup.guidance_mode", "followup.weight",
+    "greeting.enabled", "greeting.guidance_mode", "greeting.weight",
+    "invitation.enabled", "invitation.guidance_mode", "invitation.weight",
+    "life.enabled", "life.guidance_mode", "life.weight",
+    "meal.enabled", "meal.guidance_mode", "meal.weight",
+    "news.enabled", "news.guidance_mode", "news.weight",
+    "play.enabled", "play.guidance_mode", "play.weight",
+    "reminder.enabled", "reminder.guidance_mode", "reminder.weight",
+    "repair.enabled", "repair.guidance_mode", "repair.weight",
+    "screen.enabled", "screen.guidance_mode", "screen.weight",
   ],
   gates: ["note", "pause_until"],
   budgets: [
@@ -632,8 +640,12 @@ const CONTACT_FIELDS = {
     "news_hot_sources", "news_share_enabled", "news_source_kind", "news_source_uid",
     "news_source_url", "official_alert_min_severity", "official_alert_poll_minutes",
     "official_weather_alert_enabled", "planning_history_material_limit", "poke_action_cooldown_minutes",
-    "poke_action_daily_limit", "poke_action_enabled", "proactive_persona_judge_cache_minutes",
+    "poke_action_daily_limit", "poke_action_enabled",
+    "proactive_cadence_engine", "proactive_expression_style",
+    "proactive_persona_judge_cache_minutes",
     "proactive_persona_judge_threshold",
+    "reminder_followup_enabled", "reminder_followup_interval_minutes",
+    "reminder_followup_max_count", "reminder_persona_voice_enabled",
     "screen_glance_cooldown_minutes", "screen_glance_daily_limit", "screen_glance_enabled",
     "screen_glance_followup_after_minutes", "screen_glance_followup_cooldown_minutes",
     "screen_glance_followup_enabled", "screen_glance_goodnight_delay_minutes",
@@ -662,7 +674,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 137, '设置视图合起来必须是 137 个 data-field 绑定');
+  assert.equal(seen.size, 158, '设置视图合起来必须是 158 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});
@@ -2085,4 +2097,58 @@ test('路由拒绝沿用诊断步骤展示具体账号和原因，发送前终�
   assert.match(h.element.innerHTML, /该账号的平台连接不可用/);
   assert.match(h.element.innerHTML, /data-state="failed"/);
   assert.doesNotMatch(h.element.innerHTML, /owner_result/);
+});
+
+test('契机矩阵支持按目的独立配置本轮指导模式（默认/自定义/关闭）并支持定位跳转', async () => {
+  const h = harness();
+  const settings = {...baseSettings(), 'chat.guidance_mode': 'off', 'care.guidance_mode': 'custom',
+    'care.guidance_prompt': '只做轻声关心，不追问作息。', 'greeting.guidance_mode': 'default'};
+  await boot(h, settings);
+  h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'purposes'}} : null}});
+  const chatRow = h.element.innerHTML.split('data-purpose="chat"')[1].split('</article>')[0];
+  const careRow = h.element.innerHTML.split('data-purpose="care"')[1].split('</article>')[0];
+  const greetingRow = h.element.innerHTML.split('data-purpose="greeting"')[1].split('</article>')[0];
+  assert.match(chatRow, /data-field="chat\.guidance_mode"/);
+  assert.match(chatRow, /已关闭内置引导/);
+  assert.match(chatRow, /今日已发次数、对方回应状态、来源核验与 send\/skip 协议始终保留/);
+  assert.match(careRow, /data-field="care\.guidance_prompt"/);
+  assert.match(careRow, /只做轻声关心，不追问作息。/);
+  assert.match(greetingRow, /沿用内置默认/);
+  assert.equal(h.page.viewForField('chat.guidance_mode', 'bond'), 'purposes');
+  assert.equal(h.page.viewForField('chat.guidance_prompt', 'bond'), 'purposes');
+});
+
+test('主动消息表达风格与主动节奏语义辅助引擎选项展示清晰并可独立编辑', async () => {
+  const h = harness();
+  await boot(h);
+  h.element.dispatch('click', {target:{closest:sel => sel === '[data-view]' ? {dataset:{view:'sources'}} : null}});
+  const html = h.element.innerHTML;
+  assert.match(html, /data-field="proactive_expression_style"/);
+  assert.match(html, /主动消息表达风格/);
+  assert.match(html, /真人随口（推荐）/);
+  assert.match(html, /经典完整/);
+  assert.match(html, /data-field="proactive_cadence_engine"/);
+  assert.match(html, /主动节奏语义辅助引擎/);
+  assert.match(html, /自动优先 Laya JEV（推荐）/);
+  assert.match(html, /轻量 LLM 辅助（复用任务路由）/);
+  assert.match(html, /仅本地规则/);
+  assert.equal(h.page.viewForField('proactive_expression_style', 'context'), 'sources');
+  assert.equal(h.page.viewForField('proactive_cadence_engine', 'context'), 'sources');
+
+  h.element.dispatch('change', {
+    target: {
+      value: 'classic_full',
+      dataset: {field: 'proactive_expression_style', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'proactive_expression_style', kind: 'select'}, value: 'classic_full'} : null,
+    },
+  });
+  h.element.dispatch('change', {
+    target: {
+      value: 'llm',
+      dataset: {field: 'proactive_cadence_engine', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'proactive_cadence_engine', kind: 'select'}, value: 'llm'} : null,
+    },
+  });
+  assert.equal(h.page.state.data.draft.proactive_expression_style, 'classic_full');
+  assert.equal(h.page.state.data.draft.proactive_cadence_engine, 'llm');
 });

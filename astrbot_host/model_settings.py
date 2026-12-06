@@ -1,11 +1,14 @@
 """Parse native provider profiles and reply routing without loading credentials."""
 
+from collections.abc import Mapping
+
 from companion_v2.adapters.astrbot.provider import UsageTariff
 from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.execution.models import encode
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS
+from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, provider_supports_task
 from companion_v2.model_gateway.replacement_rules import checked_rules
 
 
@@ -13,6 +16,32 @@ from companion_v2.model_gateway.replacement_rules import checked_rules
 # 「最大输出 Token」低于它时，插件按这个下限上报 provider 能力，否则这些任务
 # 根本存不下来。管理面据此解释「为什么全局写 2048、界面显示 8192」。
 PROVIDER_OUTPUT_FLOOR = 8192
+
+
+def configured_fallback_ids(model):
+    """AstrBot inserts the new empty list into existing plugin settings."""
+    return (fallback_ids(model.get("fallback_provider_ids"))
+            or fallback_ids(model.get("fallback_provider_id")))
+
+
+def requested_fallback_ids(data, model):
+    if "fallback_provider_ids" in data:
+        if not isinstance(data["fallback_provider_ids"], list) or "fallback_provider_id" in data:
+            raise ValueError("provide one ordered fallback list")
+        return fallback_ids(data["fallback_provider_ids"], strict=True)
+    saved = configured_fallback_ids(model)
+    if "fallback_provider_id" not in data:
+        return saved
+    value = data["fallback_provider_id"]
+    if not isinstance(value, str) or any(char in value for char in "\r\n"):
+        raise ValueError("the legacy fallback must be one provider ID")
+    legacy = fallback_ids(value, strict=True)
+    return saved if legacy and legacy == saved[:1] else legacy
+
+
+def write_fallback_ids(model, ids):
+    model["fallback_provider_ids"] = list(ids)
+    model["fallback_provider_id"] = next(iter(ids), "")
 
 
 def provider_output_limit_rows(providers, *, plugin_global, primary_id, floor=PROVIDER_OUTPUT_FLOOR):
@@ -40,12 +69,63 @@ def provider_output_limit_rows(providers, *, plugin_global, primary_id, floor=PR
     return rows
 
 
-def conversation_provider_resolver(native_context):
-    """Follow AstrBot's per-session model for replies and proactive dialogue."""
-    def resolve(context, profile):
-        if profile.kind not in ("conversation.reply", "conversation.poke_reply",
-                                "proactive.plan", "proactive.compose"):
+CONVERSATION_PROVIDER_KINDS = frozenset((
+    "conversation.reply",
+    "conversation.poke_reply",
+    "proactive.plan",
+    "proactive.compose",
+))
+
+
+def live_global_auto_provider(native_context, *, config_reader, native_types=None, provider_resolver=None):
+    """Resolve AstrBot's live default text provider for background tasks when global provider_id is blank."""
+    def resolve(_context, profile):
+        if native_context is None:
             return None
+        config = config_reader() if callable(config_reader) else config_reader
+        model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
+        configured_id = str(model_cfg.get("provider_id") or "").strip() if isinstance(model_cfg, Mapping) else ""
+        if configured_id:
+            return None
+        from .bootstrap_provider import (
+            provider_capabilities,
+            resolve_bootstrap_provider,
+            text_provider_predicate,
+        )
+        expected_type = text_provider_predicate(native_types)
+        selection = resolve_bootstrap_provider(native_context, expected_type, "")
+        if selection.source != "auto" or not selection.provider_id:
+            return None
+        candidate_id = selection.provider_id
+        required_caps = tuple(getattr(profile, "capabilities", ()) or ("text",))
+        if callable(provider_resolver):
+            local = provider_resolver(candidate_id)
+            if local is None or not provider_supports_task(profile.kind, required_caps, local):
+                return None
+            return candidate_id
+        getter = getattr(native_context, "get_provider_by_id", None)
+        native = getter(candidate_id) if callable(getter) else None
+        if native is not None:
+            video_type = getattr(native_types, "video_provider_type", None)
+            caps = set(provider_capabilities(native, video_type=video_type))
+            if not set(required_caps).issubset(caps):
+                return None
+        return candidate_id
+    return resolve
+
+
+def conversation_provider_resolver(native_context, *, global_auto_provider=None):
+    """Follow AstrBot's per-session model for replies and proactive dialogue.
+
+    When ``global_auto_provider`` is supplied, background tasks without an
+    explicit override also follow AstrBot's live default text provider whenever
+    plugin ``model.provider_id`` is left blank.
+    """
+    def resolve(context, profile):
+        if profile.kind not in CONVERSATION_PROVIDER_KINDS:
+            if not callable(global_auto_provider):
+                return None
+            return global_auto_provider(context, profile)
         scope = context.scope
         message_type = {ScopeKind.PRIVATE: "FriendMessage", ScopeKind.GROUP: "GroupMessage"}.get(scope.kind)
         if message_type is None:
@@ -61,8 +141,9 @@ def conversation_provider_resolver(native_context):
             raise TaskError("model_provider_unavailable", "AstrBot has no model selected for this conversation")
         meta = provider.meta() if callable(getattr(provider, "meta", None)) else None
         provider_id = getattr(meta, "id", None) or getattr(provider, "provider_config", {}).get("id")
+        from .live_provider_catalog import get_live_provider
         if (not isinstance(provider_id, str) or not provider_id.strip()
-                or native_context.get_provider_by_id(provider_id) is not provider):
+                or get_live_provider(native_context, provider_id, kind="text") is not provider):
             raise TaskError("model_provider_unavailable", "the selected AstrBot conversation provider was replaced")
         return provider_id
     return resolve
@@ -104,20 +185,15 @@ def parse_routing(model):
     ids = [provider.provider_id for provider in providers]
     if len(ids) != len(set(ids)):
         raise ValueError("saved provider overrides must have distinct IDs")
-    fallback = model.get("fallback_provider_id", "")
-    if type(fallback) is not str:
-        raise ValueError("fallback requires a provider ID")
-    fallback = fallback.strip()
-    if fallback == primary:
-        fallback = ""
+    backups = tuple(item for item in configured_fallback_ids(model) if item != primary)
     raw_rules = model.get("replacement_rules", "[]")
     rules_json = raw_rules if type(raw_rules) is str else encode(raw_rules)
     rules = checked_rules(rules_json)
     # Provider IDs are checked against the live AstrBot catalog when adapters are
     # assembled. The saved settings parser has no host catalog to consult.
     output_limit = model.get("max_output_tokens", 2048)
-    selected_ids = {rule.provider_id for rule in rules} | ({fallback} if fallback else set())
+    selected_ids = {rule.provider_id for rule in rules} | set(backups)
     if any(provider.provider_id in selected_ids and output_limit > provider.maximum_output_tokens
            for provider in providers):
         raise ValueError("reply output limit exceeds a fallback or replacement provider")
-    return tuple(providers), fallback, rules_json
+    return tuple(providers), "\n".join(backups), rules_json

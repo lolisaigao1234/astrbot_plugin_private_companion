@@ -507,8 +507,9 @@ async def _fetch_forward_nodes(
         {"message_id": forward_id},
         {"id": forward_id},
     ]
-    if forward_id.isdigit():
-        numeric = int(forward_id)
+    from companion_v2.adapters.astrbot.history import parse_signed_int
+    numeric = parse_signed_int(forward_id)
+    if numeric is not None and numeric != 0:
         params_list.extend([{"message_id": numeric}, {"id": numeric}])
 
     for params in params_list:
@@ -1475,16 +1476,17 @@ def apply_debounced_private_merge(
     merged_text: str,
     *,
     has_forwards: bool = False,
-    preserve_components: bool = False,
+    attachments: tuple[Any, ...] | list[Any] = (),
 ) -> bool:
-    """Apply merged plain text onto ``event`` while keeping Forward or trailing media components intact."""
-    if not has_forwards and not preserve_components:
+    """Apply the merged text and incoming native attachments to the latest event."""
+    if not has_forwards and not attachments:
         from .private_debounce import PrivateDebounce
         return PrivateDebounce.replace_private_plain_text(event, merged_text)
     message_obj = getattr(event, "message_obj", None)
     if message_obj is None:
         return False
-    parts = _message_components(event)
+    parts = tuple(part for part in _message_components(event)
+                  if not attachments or component_kind(part) not in {"Image", "Reply"})
     try:
         if merged_text.strip():
             output: list[Any] = []
@@ -1508,10 +1510,12 @@ def apply_debounced_private_merge(
                 insert_at = 1 if (output and component_kind(output[0]) == "At"
                                   and getattr(output[0], "qq", None) == "qq_official") else 0
                 output.insert(insert_at, plain_part)
-            message_obj.message = output
+            message_obj.message = [*output, *attachments]
             message_obj.message_str = merged_text
             event.message_str = merged_text
         else:
+            if attachments:
+                message_obj.message = [*parts, *attachments]
             message_obj.message_str = ""
             event.message_str = ""
         return True

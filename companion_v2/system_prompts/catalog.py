@@ -25,6 +25,22 @@ DRAMA_DIRECTION = (
     "保持本轮指定的朗读语种、角色声线和原意，不自行添加其他说话人。"
 )
 
+S3_PRO_DIRECTION = (
+    "Fish Audio S3 Pro 朗读规则。普通聊天用自然措辞和标点表达语气，可直接朗读。"
+    "一段话的情绪、态度或节奏发生变化时，可在变化开始处写一个简短的自然语言方括号指令，"
+    "例如 <pc_tts>[忍着笑]你是故意的吧？[语气放轻]好啦，过来坐。</pc_tts>。"
+    "只改变几个词或一句短话时，用成对的局部标签圈住那几个词。"
+    "<whisper> 是耳语，<soft> 是放柔，<emphasis> 是强调关键词，<stress> 是加重词句，"
+    "<fast> 与 <slow> 调节语速，<forceful> 让语气更有力度。"
+    "例如 <pc_tts>你安心睡，<whisper>我就在这里。</whisper></pc_tts>。"
+    "让成对标签在同一个 <pc_tts> 内闭合，局部只给一种语气。分段时按各段真实语气选择标记，"
+    "语气标签放在朗读原文里，译文和聊天正文写自然文字。保持当前角色的单一声线。"
+    "日期、时间、金额和单位保留常见写法。单语日语在 <pc_tts> 上标 lang=\"ja\"，"
+    "尤其是纯汉字短句，例如 <pc_tts lang=\"ja\"><soft>大丈夫。</soft>午後3時。</pc_tts>。"
+    "一句内自然混用多种语言时省略 lang。"
+)
+
+
 _VOICE_RULES_SHARED = (
     "停顿、呼吸等表演指令只用方括号，如 [pause]，不要写成 <pause>。"
     "只有实际要朗读的原文放在 <pc_tts> 与 </pc_tts> 之间；标签内不放分段标记、代码、链接或图片说明。"
@@ -114,6 +130,12 @@ ENTRIES = (
         DRAMA_DIRECTION,
     ),
     SystemPromptEntry(
+        "voice_s3_pro", "Fish Audio S3 Pro 朗读指令", "语音规则",
+        "为 S3 Pro 设置聊天语气、局部语气标签和日语语种标记。",
+        "改动会影响 S3 Pro 的语气和日期、数字等内容的读法。",
+        S3_PRO_DIRECTION,
+    ),
+    SystemPromptEntry(
         "voice_indextts", "IndexTTS2 情绪指令", "语音规则",
         "告诉模型 IndexTTS2 只接受开头一个 [情绪：…] 指令，以及如何写朗读正文。",
         "只影响 IndexTTS2 的合成。改成其它引擎的标签写法会被当作正文念出，或完全不生效。",
@@ -165,6 +187,12 @@ ENTRIES = (
         can_disable=True,
     ),
     SystemPromptEntry(
+        "reply_cycle", "聊天中的周期阶段表达", "普通聊天",
+        "只影响私聊中如何参考本轮周期阶段。默认附带当前阶段的内置建议，自定义或关闭时省去该建议。",
+        "角色填写的阶段偏好、当下感受和周期时间线照常提供。自定义说明也可以让角色按自己的阶段偏好表达。",
+        background.REPLY_CYCLE_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
         "contact_compose", "单阶段主动联系", "主动联系",
         "管理开场、时机、关系距离和表达方式，适用于一次调用完成的主动联系。",
         "精简后，请保留角色所需的时间与交流风格说明。",
@@ -187,6 +215,12 @@ ENTRIES = (
         "管理双阶段流程第二步如何根据规划写出可发送的正文。",
         "此处会影响主动消息的切口、措辞和篇幅。",
         background.CONTACT_WRITE_GUIDANCE.strip(), can_disable=True,
+    ),
+    SystemPromptEntry(
+        "contact_image", "主动消息配图", "主动联系",
+        "决定生图可用时如何从正文选画面，以及何时交由表情图库。适用于单阶段生成和双阶段写作。",
+        "越积极的配图规则可能增加生图用量。",
+        background.CONTACT_IMAGE_GUIDANCE, can_disable=True,
     ),
     SystemPromptEntry(
         "contact_greeting", "日常问候", "主动联系",

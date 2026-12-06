@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import is_dataclass
 from inspect import isawaitable
@@ -10,6 +11,7 @@ import json
 import logging
 import time
 from typing import Any
+import weakref
 
 from companion_v2.adapters.astrbot.telegram_logging import redact_event_error, redact_event_token
 from companion_v2.execution.models import TaskContext, TaskError, encode, require
@@ -40,6 +42,359 @@ def _clear_suppressed_result_chain(event: Any) -> None:
     chain = getattr(result, "chain", None)
     if isinstance(chain, list):
         chain.clear()
+
+
+def _stop_suppressed_event(event: Any) -> None:
+    stopper = getattr(event, "stop_event", None)
+    if callable(stopper):
+        stopper()
+
+
+def suppress_recalled_turn_history(event: Any, *, req: Any = None, runner: Any = None) -> None:
+    """Stop event propagation and prevent AstrBot from saving a recalled turn to history.
+
+    AstrBot's ``internal.py`` saves history when ``not event.is_stopped() or
+    agent_runner.was_aborted()``, and skips persistence in ``_save_to_history``
+    when ``req.conversation`` is ``None``.  Stopping the event prevents history
+    writes on normal send-denials, while clearing ``req.conversation`` closes the
+    ``was_aborted()`` bypass when an in-flight runner is aborted due to recall.
+    """
+    _stop_suppressed_event(event)
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    candidates = []
+    if req is not None:
+        candidates.append(req)
+    if isinstance(state, dict):
+        active_req = state.get("_active_provider_request")
+        if active_req is not None:
+            candidates.append(active_req)
+    if runner is not None:
+        runner_req = getattr(runner, "req", None)
+        if runner_req is not None:
+            candidates.append(runner_req)
+    for request in candidates:
+        if getattr(request, "conversation", None) is not None:
+            try:
+                request.conversation = None
+            except Exception:
+                pass
+
+
+_MAX_ACTIVE_CORE_REPLY_EVENTS = 1024
+_ACTIVE_CORE_REPLY_EVENTS: OrderedDict[tuple[str, str], list[tuple[Callable[[], Any], int]]] = OrderedDict()
+
+
+def core_reply_recall_scope_key(target: Any) -> str | None:
+    """Return a canonical route scope key shared by ScopeRef and MessageRecall."""
+    if isinstance(target, str):
+        stripped = target.strip()
+        return stripped or None
+    if target is None:
+        return None
+    installation_id = getattr(target, "installation_id", None)
+    platform = getattr(target, "platform", None)
+    bot_id = getattr(target, "bot_id", None)
+    account_id = getattr(target, "account_id", None)
+    kind = getattr(target, "kind", None)
+    kind_value = getattr(kind, "value", kind)
+    native_scope_id = getattr(target, "native_scope_id", None)
+    if all(isinstance(v, str) and v for v in (
+        installation_id, platform, bot_id, account_id, kind_value, native_scope_id
+    )):
+        return "|".join((
+            installation_id, platform, bot_id, account_id, kind_value, native_scope_id
+        ))
+    return None
+
+
+def _normalize_platform_message_id(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value != 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _active_reply_keys(event: Any, prepared: Any) -> tuple[tuple[str, str], ...]:
+    scope_key = None
+    if isinstance(prepared, Mapping):
+        context = prepared.get("context")
+        scope = getattr(context, "scope", None)
+        scope_key = core_reply_recall_scope_key(scope) or core_reply_recall_scope_key(prepared.get("scope_key"))
+    if scope_key is None:
+        return ()
+    message_ids: list[str] = []
+    if isinstance(prepared, Mapping):
+        for candidate in (
+            prepared.get("event_id"),
+            getattr(prepared.get("native_input"), "event_id", None),
+        ):
+            normalized = _normalize_platform_message_id(candidate)
+            if normalized and normalized not in message_ids:
+                message_ids.append(normalized)
+    message_obj = getattr(event, "message_obj", None)
+    raw = getattr(message_obj, "raw_message", None)
+    raw_mid = raw.get("message_id") if isinstance(raw, Mapping) else getattr(raw, "message_id", None)
+    for candidate in (raw_mid, getattr(message_obj, "message_id", None)):
+        normalized = _normalize_platform_message_id(candidate)
+        if normalized and normalized not in message_ids:
+            message_ids.append(normalized)
+    return tuple((scope_key, mid) for mid in message_ids)
+
+
+def _prune_active_core_replies() -> None:
+    empty_keys = []
+    for key, entries in _ACTIVE_CORE_REPLY_EVENTS.items():
+        live = [(ref, event_id) for ref, event_id in entries if ref() is not None]
+        if live:
+            entries[:] = live
+        else:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _ACTIVE_CORE_REPLY_EVENTS.pop(key, None)
+    while len(_ACTIVE_CORE_REPLY_EVENTS) > _MAX_ACTIVE_CORE_REPLY_EVENTS:
+        _ACTIVE_CORE_REPLY_EVENTS.popitem(last=False)
+
+
+def _remove_active_entry(key: tuple[str, str], event_id: int) -> None:
+    entries = _ACTIVE_CORE_REPLY_EVENTS.get(key)
+    if not entries:
+        return
+    entries[:] = [(ref, eid) for ref, eid in entries if eid != event_id and ref() is not None]
+    if not entries:
+        _ACTIVE_CORE_REPLY_EVENTS.pop(key, None)
+
+
+def register_active_core_reply(event: Any, prepared: Any = None) -> tuple[tuple[str, str], ...]:
+    """Track an in-flight core-reply event by (scope_key, platform_message_id)."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if prepared is None and isinstance(state, dict):
+        prepared = state.get("prepared")
+    unregister_active_core_reply(event)
+    keys = _active_reply_keys(event, prepared)
+    if not keys:
+        return ()
+    _prune_active_core_replies()
+    event_id = id(event)
+    for key in keys:
+        def _on_gc(_ref: Any, *, _k: tuple[str, str] = key, _eid: int = event_id) -> None:
+            _remove_active_entry(_k, _eid)
+
+        try:
+            ref: Callable[[], Any] = weakref.ref(event, _on_gc)
+        except TypeError:
+            ref = lambda _ev=event: _ev
+        entries = _ACTIVE_CORE_REPLY_EVENTS.get(key)
+        if entries is None:
+            entries = []
+            _ACTIVE_CORE_REPLY_EVENTS[key] = entries
+        else:
+            _ACTIVE_CORE_REPLY_EVENTS.move_to_end(key)
+        entries.append((ref, event_id))
+    while len(_ACTIVE_CORE_REPLY_EVENTS) > _MAX_ACTIVE_CORE_REPLY_EVENTS:
+        _ACTIVE_CORE_REPLY_EVENTS.popitem(last=False)
+    if isinstance(state, dict):
+        state["_active_recall_keys"] = keys
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            def _cleanup_on_task_done(_task: Any) -> None:
+                if callable(getattr(event, "get_extra", None)) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
+                    unregister_active_core_reply(event)
+            state["_active_recall_task"] = task
+            state["_active_recall_task_done"] = _cleanup_on_task_done
+            task.add_done_callback(_cleanup_on_task_done)
+    return keys
+
+
+def unregister_active_core_reply(event: Any) -> int:
+    """Remove an event from the active in-flight core-reply registry."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    removed = 0
+    event_id = id(event)
+    if isinstance(state, dict):
+        old_task = state.pop("_active_recall_task", None)
+        old_done = state.pop("_active_recall_task_done", None)
+        if old_task is not None and old_done is not None:
+            try:
+                old_task.remove_done_callback(old_done)
+            except Exception:
+                pass
+        keys = state.pop("_active_recall_keys", None) or ()
+        for key in keys:
+            before = len(_ACTIVE_CORE_REPLY_EVENTS.get(key, ()))
+            _remove_active_entry(key, event_id)
+            after = len(_ACTIVE_CORE_REPLY_EVENTS.get(key, ()))
+            if before > after:
+                removed += before - after
+    return removed
+
+
+def active_core_reply_count() -> int:
+    """Return the number of currently tracked live in-flight core-reply events."""
+    _prune_active_core_replies()
+    seen: set[int] = set()
+    for entries in _ACTIVE_CORE_REPLY_EVENTS.values():
+        for ref, event_id in entries:
+            if ref() is not None:
+                seen.add(event_id)
+    return len(seen)
+
+
+def _should_silence_recalled_turn(state: Any, *, application: Any = None, now: Any = None) -> bool:
+    if not isinstance(state, dict):
+        return True
+    app = application if application is not None else state.get("application")
+    prepared = state.get("prepared")
+    context = prepared.get("context") if isinstance(prepared, Mapping) else None
+    reply_settings = getattr(app, "reply_settings", None)
+    if reply_settings is None or context is None:
+        return True
+    try:
+        observed_at = now() if callable(now) else (now if now is not None else app.tasks.now())
+        captured = reply_settings.capture(context, observed_at)
+        return bool(captured["settings"].get("recall_silence_enabled", True))
+    except Exception:
+        return True
+
+
+def _cancel_runner_object(runner: Any, event: Any) -> bool:
+    if runner is None:
+        return False
+    suppress_recalled_turn_history(event, runner=runner)
+    for attr in ("request_stop", "abort", "cancel"):
+        hook = getattr(runner, attr, None)
+        if callable(hook):
+            try:
+                hook()
+                return True
+            except Exception:
+                pass
+    return False
+
+
+def _invoke_event_runner_abort(event: Any) -> bool:
+    """Best-effort immediate stop signal on any live runner attached to *event*."""
+    invoked = False
+    try:
+        from astrbot.core.utils.active_event_registry import active_event_registry
+        stop_signal = getattr(active_event_registry, "get_background_stop_signal", None)
+        try:
+            if callable(stop_signal):
+                stop_signal(event).set()
+        except Exception:
+            pass
+        callbacks = getattr(active_event_registry, "_agent_stop_callbacks", None)
+        callback = callbacks.get(event) if isinstance(callbacks, Mapping) else None
+        if callable(callback):
+            callback()
+            invoked = True
+    except Exception:
+        pass
+
+    try:
+        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+        umo = getattr(event, "unified_msg_origin", None)
+        runner = _ACTIVE_AGENT_RUNNERS.get(umo) if umo else None
+        runner_event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
+        if runner is not None and runner_event is event:
+            if _cancel_runner_object(runner, event):
+                invoked = True
+    except Exception:
+        pass
+
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        for extra_key in ("_companion_v2_core_tool_dispatch", "_companion_v2_core_turn_gate"):
+            try:
+                extra = getter(extra_key)
+                if isinstance(extra, Mapping) and extra.get("runner") is not None:
+                    if _cancel_runner_object(extra.get("runner"), event):
+                        invoked = True
+            except Exception:
+                pass
+        for extra_key in ("agent_runner", "_agent_runner"):
+            try:
+                runner = getter(extra_key)
+                if runner is not None and _cancel_runner_object(runner, event):
+                    invoked = True
+            except Exception:
+                pass
+        for hook_key in ("agent_stop_callback", "_agent_stop_callback", "cancel_agent", "abort_agent"):
+            try:
+                hook = getter(hook_key)
+                if callable(hook):
+                    hook()
+                    invoked = True
+            except Exception:
+                pass
+
+    for attr in ("cancel_agent", "abort_agent", "request_agent_stop"):
+        hook = getattr(event, attr, None)
+        if callable(hook):
+            try:
+                hook()
+                invoked = True
+            except Exception:
+                pass
+    return invoked
+
+
+def abort_active_core_reply(
+    scope_or_key: Any,
+    message_id: Any,
+    *,
+    application: Any = None,
+    now: Any = None,
+) -> int:
+    """Immediately abort any active in-flight core-reply turn for a recalled input."""
+    scope_key = core_reply_recall_scope_key(scope_or_key)
+    normalized_mid = _normalize_platform_message_id(message_id)
+    if not scope_key or not normalized_mid:
+        return 0
+    _prune_active_core_replies()
+    entries = list(_ACTIVE_CORE_REPLY_EVENTS.get((scope_key, normalized_mid), ()))
+    if not entries:
+        return 0
+    aborted = 0
+    seen_ids: set[int] = set()
+    for ref, event_id in entries:
+        if event_id in seen_ids:
+            continue
+        event = ref()
+        if event is None:
+            continue
+        seen_ids.add(event_id)
+        getter = getattr(event, "get_extra", None)
+        state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        if not _should_silence_recalled_turn(state, application=application, now=now):
+            continue
+        if isinstance(state, dict):
+            state["recall_aborted"] = True
+            state["silent_suppressed"] = True
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter("agent_stop_requested", True)
+            except Exception:
+                pass
+        _clear_suppressed_result_chain(event)
+        suppress_recalled_turn_history(event)
+        _invoke_event_runner_abort(event)
+        finish_core_reply_presence(event, force=True)
+        aborted += 1
+        event_ref = (state.get("prepared") or {}).get("event_ref") if isinstance(state, dict) and isinstance(state.get("prepared"), Mapping) else None
+        logger.info("[CompanionV2] 检测到撤回，已立即中止进行中的核心回复 event_ref=%s message_id=%s",
+                    event_ref, normalized_mid)
+    return aborted
 
 
 Authorize = Callable[[Any], Awaitable[Any]]
@@ -207,14 +562,51 @@ def _watch_delivery_turn_end(event: Any, state: dict) -> None:
     task.add_done_callback(delivery_net_done)
 
 
-def private_reply_interrupted(state):
+def _message_has_media(message: Any) -> bool:
+    """True when message carries any Image/Record/Video/File component (never drop paid media on text_only)."""
+    chain = getattr(message, "chain", None)
+    if not isinstance(chain, (list, tuple)):
+        return False
+    for component in chain:
+        ctype = getattr(getattr(component, "type", None), "name", None)
+        if ctype in {"Image", "Record", "Video", "File"}:
+            return True
+        cls_name = type(component).__name__
+        if cls_name in {"Image", "Record", "Video", "File"}:
+            return True
+    return False
+
+
+def _private_interrupt_mode(state: Mapping) -> str:
+    prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    if isinstance(prepared, Mapping):
+        for candidate in (
+            prepared.get("private_interrupt_mode"),
+            (prepared.get("presentation_settings") or {}).get("private_interrupt_mode")
+            if isinstance(prepared.get("presentation_settings"), Mapping)
+            else None,
+            (prepared.get("segmentation_settings") or {}).get("private_interrupt_mode")
+            if isinstance(prepared.get("segmentation_settings"), Mapping)
+            else None,
+        ):
+            if candidate in {"text_only", "off", "all"}:
+                return candidate
+    return "text_only"
+
+
+def private_reply_interrupted(state, *, has_media: bool = False):
+    mode = _private_interrupt_mode(state)
+    if mode == "off":
+        return False
+    if mode == "text_only" and has_media:
+        return False
     signal = state.get("_private_input_signal")
     if signal is None or not signal.is_set():
         return False
     if not state.get("reply_interrupted"):
         state["reply_interrupted"] = True
-        logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s",
-                    state["prepared"].get("event_ref"), state["send_returns"])
+        logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s mode=%s",
+                    state["prepared"].get("event_ref"), state["send_returns"], mode)
         _keep_confirmed_reply_history(state)
     return True
 
@@ -275,6 +667,7 @@ def prepare_core_reply_event(
     media_submit: Callable | None = None,
     owner: Any = None,
     application: Any = None,
+    astrbot_context: Any = None,
     assert_connection_current: Callable[[], Any] | None = None,
     wait_connection_changed: Callable[[], Awaitable[Any]] | None = None,
 ) -> None:
@@ -309,6 +702,7 @@ def prepare_core_reply_event(
                 raise
 
         async def authorized_send(message: Any, *args: Any, **kwargs: Any) -> Any:
+            active_req = state.get("_active_provider_request")
             try:
                 with redact_event_token(event):
                     return await guarded_send(message, *args, **kwargs)
@@ -317,7 +711,10 @@ def prepare_core_reply_event(
                 if _is_silent_send_denial(error):
                     state["silent_suppressed"] = True
                     _clear_suppressed_result_chain(event)
+                    suppress_recalled_turn_history(event, req=active_req)
                     return None
+                if state.get("denial_notified"):
+                    suppress_recalled_turn_history(event, req=active_req)
                 raise redact_event_error(event, error)
 
         def arm_private_reply_interrupt() -> None:
@@ -333,16 +730,95 @@ def prepare_core_reply_event(
 
                 state["_private_input_signal"] = watch_private_window_input(runtime, scope)
 
+        def _is_qq_platform() -> bool:
+            platform_getter = getattr(event, "get_platform_name", None)
+            return callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
+
+        async def _pace_qq_send(*, current_has_record: bool) -> None:
+            if not _is_qq_platform() or QQ_RECORD_PART_PACE_SECONDS <= 0:
+                return
+            last_at = state.get("_qq_last_send_monotonic")
+            last_had_record = bool(state.get("_qq_last_send_had_record", False))
+            if last_at is None or not (last_had_record or current_has_record):
+                return
+            remaining = QQ_RECORD_PART_PACE_SECONDS - (time.monotonic() - last_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+        def _record_qq_send(*, had_record: bool) -> None:
+            if _is_qq_platform():
+                state["_qq_last_send_monotonic"] = time.monotonic()
+                state["_qq_last_send_had_record"] = had_record
+
+        async def deliver_deferred_reaction(*args: Any, **kwargs: Any) -> tuple[bool, Any]:
+            """Retrieve and deliver an optional separate-after reaction sticker."""
+            signal = state.get("_private_input_signal")
+            if signal is not None and signal.is_set():
+                return False, None
+            from astrbot.core.message.components import Record
+            from .core_reply_media_delivery import native_wire_message
+            from .core_reply_voice import release_pending_voice_claim
+            from .core_reply_idempotency import record_core_reply_delivery
+            from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
+            attachment = await prepare_deferred_core_reaction_image(
+                event, authorize=authorize_delivery)
+            if attachment is None:
+                return False, None
+            part = attachment
+            attachment_has_record = any(
+                isinstance(component, Record) for component in getattr(part, "chain", ())
+            )
+            await _pace_qq_send(current_has_record=attachment_has_record)
+            try:
+                await authorize_delivery()
+                wire = await native_wire_message(event, part)
+                assert_core_reply_connection(event)
+            except BaseException:
+                release_pending_voice_claim(event)
+                raise
+            if private_reply_interrupted(state, has_media=True):
+                release_pending_voice_claim(event)
+                return False, None
+            arm_private_reply_interrupt()
+            state["send_attempts"] += 1
+            notify_delivery("started")
+            from .core_reply_behavior import observe_core_behavior_delivery
+            observe_core_behavior_delivery(event, part, "started")
+            try:
+                send_result = await state["_original_send"](wire, *args, **kwargs)
+            except BaseException:
+                state["send_unknown"] += 1
+                notify_delivery("unknown")
+                observe_core_behavior_delivery(event, part, "unknown")
+                raise
+            if send_result is False:
+                release_pending_voice_claim(event)
+                state["send_failed"] += 1
+                notify_delivery("failed")
+                observe_core_behavior_delivery(event, part, "failed")
+                raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
+            _record_qq_send(had_record=attachment_has_record)
+            state["send_returns"] += 1
+            record_core_reply_delivery(event, part)
+            notify_delivery("returned")
+            observe_core_behavior_delivery(event, part, "returned")
+            try:
+                from .core_reply_reaction_delivery import observe_core_reaction_returned
+                observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
+            except Exception:
+                pass
+            return True, send_result
+
         async def guarded_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             if getattr(message, "type", None) in {"tool_call", "tool_result", "agent_stats", "reasoning", "break"}:
                 return await state["_original_send"](message, *args, **kwargs)
-            # Strip reaction-intent protocol before either branch: native
-            # bubble/stream adapters can submit each bubble through send()
-            # directly.  Leave other protocol cleanup to presentation so its
-            # diagnostics (removed-text/tool-call notes) still run.
+            # Strip trailing protocol before either branch: native bubble/stream
+            # adapters can submit each bubble through send() directly. Leave
+            # other protocol cleanup to presentation so its diagnostics
+            # (removed-text/tool-call notes) still run.
             raw_message = _plain_text(message)
-            folded = raw_message.casefold()
-            if "pc" in folded and "reaction" in folded and "expression" in folded:
+            from companion_v2.conversation.text_processing import has_internal_trailing_protocol
+            if has_internal_trailing_protocol(raw_message):
                 from .core_reply_presentation import strip_internal_expression_message
                 message = strip_internal_expression_message(message)
                 if message is None:
@@ -353,6 +829,14 @@ def prepare_core_reply_event(
                 message = strip_internal_expression_message(message)
                 if message is None:
                     return None
+                from .core_reply_image_review_gate import enforce_group_image_review_gate
+                gate_outcome = await enforce_group_image_review_gate(
+                    event, message, source="external_tool_send"
+                )
+                if gate_outcome.blocked_count > 0:
+                    if gate_outcome.message is None:
+                        return None
+                    message = gate_outcome.message
                 send_result = await state["_original_send"](message, *args, **kwargs)
                 if send_result is not False:
                     try:
@@ -362,8 +846,9 @@ def prepare_core_reply_event(
                         pass
                 return send_result
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+                suppress_recalled_turn_history(event)
                 return None
-            if private_reply_interrupted(state):
+            if private_reply_interrupted(state, has_media=_message_has_media(message)):
                 return None
             if state["send_unknown"]:
                 raise TaskError("core_reply_delivery_unknown", "the platform send outcome is unknown; do not replay this reply")
@@ -380,6 +865,8 @@ def prepare_core_reply_event(
             voice_source = getattr(message, "_companion_v2_voice_source", _plain_text(message))
             message = present_core_reply_message(event, message, from_stream=True)
             if message is None:
+                if state.get("_text_presentation_removed"):
+                    suppress_recalled_turn_history(event)
                 return None
             if state.get("_voice_authored") and hasattr(message, "chain"):
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
@@ -399,27 +886,10 @@ def prepare_core_reply_event(
             result = None
             outbound_parts = native_reply_messages(event, message)
             from astrbot.core.message.components import Record
-            platform_getter = getattr(event, "get_platform_name", None)
-            is_qq_platform = callable(platform_getter) and platform_getter() in _QQ_PACE_PLATFORMS
-
-            async def _pace_qq_send(*, current_has_record: bool) -> None:
-                if not is_qq_platform or QQ_RECORD_PART_PACE_SECONDS <= 0:
-                    return
-                last_at = state.get("_qq_last_send_monotonic")
-                last_had_record = bool(state.get("_qq_last_send_had_record", False))
-                if last_at is None or not (last_had_record or current_has_record):
-                    return
-                remaining = QQ_RECORD_PART_PACE_SECONDS - (time.monotonic() - last_at)
-                if remaining > 0:
-                    await asyncio.sleep(remaining)
-
-            def _record_qq_send(*, had_record: bool) -> None:
-                if is_qq_platform:
-                    state["_qq_last_send_monotonic"] = time.monotonic()
-                    state["_qq_last_send_had_record"] = had_record
 
             for part in outbound_parts:
-                if private_reply_interrupted(state):
+                part_has_media = _message_has_media(part)
+                if private_reply_interrupted(state, has_media=part_has_media):
                     break
                 # A repeat right after an accepted body is the same delivery twice.
                 # Only this guarded native loop is compared: send_streaming paths
@@ -428,6 +898,15 @@ def prepare_core_reply_event(
                 # notification and no behavior record for a body that never leaves.
                 if should_drop_core_reply_duplicate(event, part):
                     continue
+                from .core_reply_image_review_gate import enforce_group_image_review_gate
+                gate_outcome = await enforce_group_image_review_gate(
+                    event, part, source="core_reply_final"
+                )
+                if gate_outcome.blocked_count > 0:
+                    if gate_outcome.message is None:
+                        release_pending_voice_claim(event)
+                        continue
+                    part = gate_outcome.message
                 current_has_record = any(isinstance(component, Record) for component in getattr(part, "chain", ()))
                 await _pace_qq_send(current_has_record=current_has_record)
                 try:
@@ -439,7 +918,7 @@ def prepare_core_reply_event(
                 except BaseException:
                     release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state):
+                if private_reply_interrupted(state, has_media=part_has_media or _message_has_media(wire)):
                     release_pending_voice_claim(event)
                     break
                 arm_private_reply_interrupt()
@@ -481,56 +960,10 @@ def prepare_core_reply_event(
             # accepted by the platform.  Retrieve the optional image only now,
             # then deliver it as its own native message so retrieval latency
             # cannot delay the final text segment.
-            signal = state.get("_private_input_signal")
-            if ((signal is None or not signal.is_set())
-                    and any(sent_core_text(part).strip() for part in outbound_parts)):
-                from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
-                attachment = await prepare_deferred_core_reaction_image(
-                    event, authorize=authorize_delivery)
-                if attachment is not None:
-                    part = attachment
-                    attachment_has_record = any(
-                        isinstance(component, Record) for component in getattr(part, "chain", ())
-                    )
-                    await _pace_qq_send(current_has_record=attachment_has_record)
-                    try:
-                        await authorize_delivery()
-                        wire = await native_wire_message(event, part)
-                        assert_core_reply_connection(event)
-                    except BaseException:
-                        release_pending_voice_claim(event)
-                        raise
-                    if private_reply_interrupted(state):
-                        release_pending_voice_claim(event)
-                        return result
-                    arm_private_reply_interrupt()
-                    state["send_attempts"] += 1
-                    notify_delivery("started")
-                    from .core_reply_behavior import observe_core_behavior_delivery
-                    observe_core_behavior_delivery(event, part, "started")
-                    try:
-                        result = await state["_original_send"](wire, *args, **kwargs)
-                    except BaseException:
-                        state["send_unknown"] += 1
-                        notify_delivery("unknown")
-                        observe_core_behavior_delivery(event, part, "unknown")
-                        raise
-                    if result is False:
-                        release_pending_voice_claim(event)
-                        state["send_failed"] += 1
-                        notify_delivery("failed")
-                        observe_core_behavior_delivery(event, part, "failed")
-                        raise TaskError("core_reply_platform_unavailable", "the platform did not accept this reply")
-                    _record_qq_send(had_record=attachment_has_record)
-                    state["send_returns"] += 1
-                    record_core_reply_delivery(event, part)
-                    notify_delivery("returned")
-                    observe_core_behavior_delivery(event, part, "returned")
-                    try:
-                        from .core_reply_reaction_delivery import observe_core_reaction_returned
-                        observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
-                    except Exception:
-                        pass
+            if any(sent_core_text(part).strip() for part in outbound_parts):
+                delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
+                if delivered_attachment:
+                    result = attachment_result
             return result
 
         def notify_delivery(stage: str) -> None:
@@ -556,6 +989,7 @@ def prepare_core_reply_event(
                     pass
 
         async def authorized_streaming(*args: Any, **kwargs: Any) -> Any:
+            active_req = state.get("_active_provider_request")
             try:
                 with redact_event_token(event):
                     return await guarded_streaming(*args, **kwargs)
@@ -564,15 +998,44 @@ def prepare_core_reply_event(
                 if _is_silent_send_denial(error):
                     state["silent_suppressed"] = True
                     _clear_suppressed_result_chain(event)
+                    suppress_recalled_turn_history(event, req=active_req)
                     return None
+                if state.get("denial_notified"):
+                    suppress_recalled_turn_history(event, req=active_req)
                 raise redact_event_error(event, error)
 
         async def guarded_streaming(*args: Any, **kwargs: Any) -> Any:
             # AstrBot skips result decorators for an active stream with no chain.
             # Its own streaming result therefore activates the send check here.
             if not state.get("delivery_guard_active") and not is_core_reply_stream(event):
+                ext_args = list(args)
+                ext_kwargs = dict(kwargs)
+                ext_stream = ext_args[0] if ext_args else ext_kwargs.get("generator")
+                if ext_stream is not None and hasattr(ext_stream, "__aiter__"):
+                    async def _gated_external_stream():
+                        from .core_reply_image_review_gate import (
+                            chain_has_potential_group_review_media,
+                            enforce_group_image_review_gate,
+                        )
+                        async for chunk in ext_stream:
+                            chunk_chain = getattr(chunk, "chain", None)
+                            if chain_has_potential_group_review_media(chunk_chain):
+                                gate_outcome = await enforce_group_image_review_gate(
+                                    event, chunk, source="external_tool_stream"
+                                )
+                                if gate_outcome.blocked_count > 0:
+                                    if gate_outcome.message is None:
+                                        continue
+                                    chunk = gate_outcome.message
+                            yield chunk
+                    if ext_args:
+                        ext_args[0] = _gated_external_stream()
+                    else:
+                        ext_kwargs["generator"] = _gated_external_stream()
+                    return await state["_original_send_streaming"](*ext_args, **ext_kwargs)
                 return await state["_original_send_streaming"](*args, **kwargs)
             if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+                suppress_recalled_turn_history(event)
                 notify_delivery("finished")
                 restore_core_reply_event(event)
                 return None
@@ -586,24 +1049,27 @@ def prepare_core_reply_event(
             original_args = list(args)
             original_kwargs = dict(kwargs)
             stream = original_args[0] if original_args else original_kwargs.get("generator")
-            from .core_reply_segmentation import send_group_stream, uses_managed_group_stream
+            from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
             from .core_reply_presentation import (
                 core_reply_presentation, present_core_reply_stream, presented_stream,
                 strip_internal_expression_stream,
             )
-            managed_group_stream = hasattr(stream, "__aiter__") and uses_managed_group_stream(event)
+            managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
             presentation = core_reply_presentation(event)
             platform_getter = getattr(event, "get_platform_name", None)
             platform = (platform_getter() if callable(platform_getter)
                         else getattr(getattr(event, "platform_meta", None), "name", None))
             native_bubbles = presentation is not None and platform == "aiocqhttp"
-            if stream is not None and hasattr(stream, "__aiter__"):
+            # Managed core streams run their own protocol filter with live
+            # reaction/voice capture hooks so tags are stripped without losing
+            # <pc_tts> / <pc_reaction_expression> intent.
+            if stream is not None and hasattr(stream, "__aiter__") and not managed_core_stream:
                 stream = strip_internal_expression_stream(stream)
-            prepared_stream = (presentation if not managed_group_stream and not native_bubbles
+            prepared_stream = (presentation if not managed_core_stream and not native_bubbles
                                and hasattr(stream, "__aiter__") else None)
             if prepared_stream is not None:
                 stream = present_core_reply_stream(event, stream)
-            accounted_by_parts = managed_group_stream or native_bubbles
+            accounted_by_parts = managed_core_stream or native_bubbles
             state["_stream_send_accounted_by_parts"] = accounted_by_parts
 
             def start_stream() -> None:
@@ -615,8 +1081,21 @@ def prepare_core_reply_event(
 
             if stream is not None and hasattr(stream, "__aiter__"):
                 async def observed_stream():
+                    from .core_reply_image_review_gate import (
+                        chain_has_potential_group_review_media,
+                        enforce_group_image_review_gate,
+                    )
                     async for chunk in stream:
                         assert_core_reply_connection(event)
+                        chunk_chain = getattr(chunk, "chain", None)
+                        if chain_has_potential_group_review_media(chunk_chain):
+                            gate_outcome = await enforce_group_image_review_gate(
+                                event, chunk, source="core_reply_stream"
+                            )
+                            if gate_outcome.blocked_count > 0:
+                                if gate_outcome.message is None:
+                                    continue
+                                chunk = gate_outcome.message
                         if not accounted_by_parts and is_core_sendable_message(chunk):
                             start_stream()
                         chunks.append(_plain_text(chunk))
@@ -630,9 +1109,13 @@ def prepare_core_reply_event(
                 if not hasattr(stream, "__aiter__") and is_core_sendable_message(stream):
                     start_stream()
                 try:
-                    if managed_group_stream:
+                    if managed_core_stream:
+                        if event.send == state["_original_send"]:
+                            event.send = state["_send_wrapper"]
+                            from .core_reply_tracking import activate_core_reply_tracking
+                            activate_core_reply_tracking(event)
                         generator = original_args[0] if original_args else original_kwargs["generator"]
-                        result = await send_group_stream(event, generator)
+                        result = await send_managed_core_stream(event, generator)
                     else:
                         with presented_stream(prepared_stream):
                             result = await state["_original_send_streaming"](*original_args, **original_kwargs)
@@ -654,6 +1137,11 @@ def prepare_core_reply_event(
                     # QQ implements streaming through event.send. Count its
                     # real send invocations once, rather than the outer stream.
                     state["send_attempts"] -= 1
+                try:
+                    from .qq_pre_reply_reaction import clear_pre_reply_reaction
+                    await clear_pre_reply_reaction(event)
+                except Exception:
+                    pass
                 notify_delivery("finished")
                 state["_presence_stream_active"] = False
                 restore_core_reply_event(event)
@@ -663,15 +1151,21 @@ def prepare_core_reply_event(
         state["_authorize_delivery"] = authorize_delivery
         state["_notify_delivery"] = notify_delivery
         state["_notify_sent"] = notify_sent
+        state["_deliver_deferred_reaction"] = deliver_deferred_reaction
 
     state.pop("_text_presentation", None)
     state.pop("_text_presentation_removed", None)
+    state.pop("_trailing_meta", None)
     state.pop("_prepared_decoration", None)
     state.pop("_deferred_t2i", None)
     state.pop("_private_input_signal", None)
     state.pop("_confirmed_reply_texts", None)
     state.pop("_private_reply_history", None)
+    state.pop("_passive_cadence_prepared", None)
+    state.pop("_passive_cadence_result", None)
     state.pop("reply_interrupted", None)
+    state.pop("_core_request_seen", None)
+    state.pop("_active_provider_request", None)
     old_task, old_callback = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if old_task is not None and old_callback is not None:
         old_task.remove_done_callback(old_callback)
@@ -687,11 +1181,13 @@ def prepare_core_reply_event(
         media_submit=media_submit,
         owner=owner,
         application=application,
+        astrbot_context=astrbot_context,
         assert_connection_current=assert_connection_current,
         wait_connection_changed=wait_connection_changed,
         delivery_guard_active=False,
         denial_notified=False,
         silent_suppressed=False,
+        recall_aborted=False,
         send_attempts=0,
         send_returns=0,
         send_unknown=0,
@@ -701,6 +1197,7 @@ def prepare_core_reply_event(
         _presence_stream_active=False,
     )
     event.set_extra(CORE_REPLY_CONTEXT_EXTRA, state)
+    register_active_core_reply(event, prepared)
     watch_core_reply_connection(event)
     from .core_reply_idempotency import begin_core_reply_delivery_turn, reset_core_reply_delivery_net
     if begin_core_reply_delivery_turn(event):
@@ -723,8 +1220,6 @@ def prepare_core_reply_event(
         event.send_streaming = state["_streaming_wrapper"]
     from .core_reply_voice import prepare_core_reply_voice
     prepare_core_reply_voice(event)
-    if isinstance(prepared, Mapping) and prepared.get("reaction_reply_enabled"):
-        event.set_extra("enable_streaming", False)
 
 
 def adopt_core_reply_event(
@@ -740,6 +1235,7 @@ def adopt_core_reply_event(
     prepare_send: PrepareSend | None = None,
     media_submit: Callable | None = None,
     application: Any = None,
+    astrbot_context: Any = None,
     assert_connection_current: Callable[[], Any] | None = None,
     wait_connection_changed: Callable[[], Awaitable[Any]] | None = None,
 ) -> bool:
@@ -776,6 +1272,11 @@ def adopt_core_reply_event(
     state.update(
         prepared=prepared,
         owner=owner,
+        **(
+            {"astrbot_context": astrbot_context}
+            if astrbot_context is not None
+            else {}
+        ),
         authorize=authorize,
         _require_authorization_result=_require_authorization_result,
         on_denied=on_denied,
@@ -793,6 +1294,7 @@ def adopt_core_reply_event(
         previous_done = state.pop("_connection_owner_done", None)
         if previous_task is not None and previous_done is not None:
             previous_task.remove_done_callback(previous_done)
+    register_active_core_reply(event, prepared)
     watch_core_reply_connection(event)
     if changed_owner and on_reply_end is not None:
         task = asyncio.current_task()
@@ -838,6 +1340,8 @@ def restore_core_reply_event(event: Any) -> None:
     state.pop("_prepared_decoration", None)
     state.pop("_deferred_t2i", None)
     state.pop("_private_reply_history", None)
+    state.pop("_active_provider_request", None)
+    unregister_active_core_reply(event)
     event.send = state["_original_send"]
     original_streaming = state.get("_original_send_streaming")
     if callable(original_streaming):

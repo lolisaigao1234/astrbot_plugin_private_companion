@@ -213,20 +213,25 @@ class NativeConversationObservations:
                 accounts.add(account)
         return min(64, len(accounts))
 
-    def capture_input(self, context, native_input, *, turn_id):
+    def capture_input(self, context, native_input, *, turn_id, defer_expression_feedback=None):
         from .native_turns import NativeConversationTurns
         inputs = getattr(native_input, "telegram_burst", ()) or (native_input,)
+        defer_feedback = (
+            bool(getattr(self.messages, "trailing_meta_active", True))
+            if defer_expression_feedback is None
+            else bool(defer_expression_feedback)
+        )
         own = reference = None
         with self.runtime.transaction():
             for original in inputs:
-                reference = self._capture_input_source(context, original, turn_id) or reference
+                reference = self._capture_input_source(context, original, turn_id, defer_feedback) or reference
                 if reference is not None and reference.owner != REFERENCE_OWNER:
                     own = reference
             # Forwarded and quoted words are never the turn's authenticated input.
             NativeConversationTurns(self.runtime).admit(context, native_input, turn_id, own)
         return own or reference
 
-    def _capture_input_source(self, context, native_input, turn_id):
+    def _capture_input_source(self, context, native_input, turn_id, defer_expression_feedback=False):
         if (context.scope != native_input.route.scope or context.actor.principal != native_input.principal
                 or context.role_binding.role != native_input.role or context.audience != native_input.recipients):
             raise TaskError("native_observation_context_changed", "native input must keep its verified identity and route")
@@ -249,7 +254,8 @@ class NativeConversationObservations:
                 source_owner=REFERENCE_OWNER if forwarded else INPUT_OWNER,
                 awareness_enabled=self._awareness_enabled(context),
                 peer_count=self._peer_count(context, native_input.at),
-                quote_sender_ids=tuple(q.sender_id for q in getattr(native_input, "quotes", ())))
+                quote_sender_ids=tuple(q.sender_id for q in getattr(native_input, "quotes", ())),
+                defer_expression_feedback=defer_expression_feedback)
         return reference
 
     def capture_output(self, context, *, turn_id, event_id, text, at, state="output_observed"):
@@ -281,7 +287,8 @@ class NativeConversationObservations:
             state="send_returned", source_owner=REALITY_ASSISTANT_OWNER)
 
     def _record(self, context, identifier, turn_id, event_id, text, at, *, kind, state,
-                source_owner=None, awareness_enabled=False, peer_count=0, quote_sender_ids=()):
+                source_owner=None, awareness_enabled=False, peer_count=0, quote_sender_ids=(),
+                defer_expression_feedback=False):
         require(self.tasks.check_context_access(context, action="conversation.reply", observed_at=self.tasks.now()))
         with self.runtime.transaction() as connection:
             existing = connection.execute("SELECT * FROM conversation_native_observations WHERE observation_id = ?",
@@ -335,7 +342,8 @@ class NativeConversationObservations:
                     "event_id": event_id, "context_json": encode(context), "source_json": encode(reference),
                     "content_hash": record.content_hash, "observed_at": stamp(issued_at)}), record.payload,
                     awareness_enabled=awareness_enabled, peer_count=peer_count,
-                    quote_sender_ids=quote_sender_ids)
+                    quote_sender_ids=quote_sender_ids,
+                    defer_expression_feedback=defer_expression_feedback)
             elif core_reply and kind == "assistant" and state == "send_returned":
                 from .native_turns import NativeConversationTurns
                 NativeConversationTurns(self.runtime).sent(turn_id, at, observation_id=reference.source_id)
@@ -364,7 +372,7 @@ class NativeConversationObservations:
             logger.warning("[CompanionV2] 核心聊天衍生观察降级 owner=%s error_type=%s", name, type(error).__name__)
 
     def _observe_input(self, connection, context, event, text, *, awareness_enabled=False, peer_count=0,
-                       quote_sender_ids=()):
+                       quote_sender_ids=(), defer_expression_feedback=False):
         for name in ("acquaintance", "habits"):
             owner = getattr(self.messages, name, None)
             if owner is not None:
@@ -374,7 +382,7 @@ class NativeConversationObservations:
                         observer(context, event, connection)
                 self._optional_observer(connection, name, observe)
         expression = getattr(self.messages, "expression_style_context", None)
-        if expression is not None:
+        if expression is not None and not defer_expression_feedback:
             self._optional_observer(connection, "expression_feedback", lambda: expression.consume_feedback(
                 connection, context=context, text=text, received_at=event.received_at))
         if context.scope.kind is ScopeKind.GROUP:

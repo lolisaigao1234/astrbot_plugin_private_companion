@@ -13,6 +13,7 @@ from companion_v2.execution.models import Lane, ProviderBinding, digest, encode
 from companion_v2.identity_policy.models import _opaque
 
 from .failures import ModelFailure
+from .fallbacks import fallback_ids
 from .refusal import DEFAULT_REFUSAL_TERMS_TEXT, parse_refusal_terms
 from .response_diagnostics import ResponseDiagnostics
 
@@ -160,10 +161,9 @@ class ModelTaskProfile:
             raise ValueError("model tasks require an explicit lane and task prompt")
         if type(self.max_output_tokens) is not int or not 1 <= self.max_output_tokens <= MAX_MODEL_OUTPUT_TOKENS:
             raise ValueError("output ceiling is outside the local model profile")
-        if self.default_fallback:
-            _opaque(self.default_fallback, field="default_fallback")
         if not isinstance(self.default_fallback, str):
-            raise ValueError("fallback must be an identifier or explicit empty string")
+            raise ValueError("fallback must be stored as text")
+        fallback_ids(self.default_fallback, strict=True)
         if not self.capabilities or len(set(self.capabilities)) != len(self.capabilities):
             raise ValueError("model capabilities must be nonempty and unique")
         for capability in self.capabilities:
@@ -448,8 +448,11 @@ class ProviderResponse:
     failure: ModelFailure | None = None
     captured_output: CapturedModelOutput | None = None
     diagnostics: ResponseDiagnostics | None = None
+    response_format_downgraded: bool = False
 
     def __post_init__(self):
+        if type(self.response_format_downgraded) is not bool:
+            raise ValueError("response_format_downgraded must be an explicit boolean")
         if self.diagnostics is not None and not isinstance(self.diagnostics, ResponseDiagnostics):
             raise ValueError("provider diagnostics must contain only trusted response metadata")
         if self.status not in ("generated", "not_started", "unknown"):
@@ -546,3 +549,4 @@ class ModelCompletion:
     usage_known: bool
     tool_calls: tuple[ToolCall, ...] = ()
     captured_output: CapturedModelOutput | None = None
+    response_format_downgraded: bool = False

@@ -109,7 +109,7 @@ async def native_wire_message(event, message):
     if callable(getter) and getter() == "telegram":
         from companion_v2.adapters.astrbot.telegram_wire import telegram_component
         return _derive(message, [telegram_component(part) for part in message.chain])
-    if callable(getter) and getter() == "wechat_native":
+    if callable(getter) and getter() in ("wechat_native", "douyin"):
         chain = getattr(message, "chain", ())
         if any(isinstance(part, Face) for part in chain):
             return _derive(message, [Plain(text=f"[QQ表情 {part.id}]") if isinstance(part, Face) else part

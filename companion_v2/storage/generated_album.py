@@ -15,7 +15,9 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from threading import Lock
 
+from .fs_paths import atomic_write_bytes, path_stat
 from .image_payloads import image_extension
 
 
@@ -23,6 +25,7 @@ GENERATED_ALBUM_DIRNAME = "generated-album"
 ALBUM_HIDDEN_KEY_PREFIX = "image.album.hidden.v1:"
 _SAFE_ROLE_SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 _SHORT_ID_SUFFIX_RE = re.compile(r"-([0-9a-f]{12})$")
+_ALBUM_SYNC_LOCK = Lock()
 _WINDOWS_RESERVED_NAMES = frozenset({
     "con", "prn", "aux", "nul",
     *(f"com{index}" for index in range(1, 10)),
@@ -149,24 +152,36 @@ def album_filename(
     return f"{stamp}-{action_label}-{short_id}{extension}"
 
 
-def _existing_short_ids(album_dir: Path) -> set[str]:
-    existing: set[str] = set()
-    if not album_dir.is_dir():
-        return existing
+def _existing_album_files(album_dir: Path) -> tuple[set[str], dict[int, list[Path]]]:
+    short_ids: set[str] = set()
+    paths_by_size: dict[int, list[Path]] = {}
     with os.scandir(album_dir) as entries:
         for entry in entries:
             if entry.name.startswith("."):
                 continue
+            match = _SHORT_ID_SUFFIX_RE.search(Path(entry.name).stem)
+            if match is None:
+                continue
             try:
                 if not entry.is_file(follow_symlinks=False):
                     continue
+                size = entry.stat(follow_symlinks=False).st_size
             except OSError:
                 continue
-            stem = Path(entry.name).stem
-            match = _SHORT_ID_SUFFIX_RE.search(stem)
-            if match is not None:
-                existing.add(match.group(1))
-    return existing
+            short_ids.add(match.group(1))
+            paths_by_size.setdefault(size, []).append(Path(entry.path))
+    return short_ids, paths_by_size
+
+
+def _existing_content_hashes(paths: list[Path]) -> set[str]:
+    hashes = set()
+    for path in paths:
+        try:
+            with path.open("rb") as stream:
+                hashes.add(hashlib.file_digest(stream, "sha256").hexdigest())
+        except OSError:
+            continue
+    return hashes
 
 
 def materialize_album_image(
@@ -186,22 +201,16 @@ def materialize_album_image(
         raise ValueError("album image target escapes album directory")
     if target.is_symlink():
         raise ValueError("album image target cannot be a symlink")
-    if target.exists():
+    if path_stat(target) is not None:
         return False
 
-    handle, temporary = tempfile.mkstemp(prefix=".album-", suffix=".tmp", dir=base)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if target.exists() or target.is_symlink():
-            return False
-        os.replace(temporary, target)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return True
+    return atomic_write_bytes(
+        target,
+        content,
+        prefix=".album-",
+        suffix=".tmp",
+        skip_if_same_size=False,
+    )
 
 
 def sync_generated_album_folder(
@@ -223,34 +232,34 @@ def sync_generated_album_folder(
     elif not resolved_target.is_relative_to(Path(data_root).resolve()):
         raise ValueError("generated album root escapes data root")
 
-    existing = _existing_short_ids(resolved_target)
-    synced_count = 0
-    total_count = 0
-    for entry in entries:
-        image_id = getattr(entry, "image_id", None)
-        content = getattr(entry, "content", None)
-        if not isinstance(image_id, str) or not image_id or not isinstance(content, bytes) or not content:
-            continue
-        total_count += 1
-        short_id = album_short_id(image_id)
-        if short_id in existing:
-            continue
-        descriptor = getattr(entry, "descriptor", None)
-        mime_type = getattr(descriptor, "mime_type", "") if descriptor is not None else ""
-        filename = album_filename(
-            image_id,
-            getattr(entry, "created_at", ""),
-            getattr(entry, "action", ""),
-            content,
-            mime_type=mime_type,
-        )
-        if materialize_album_image(
-            resolved_target,
-            filename=filename,
-            content=content,
-        ):
-            synced_count += 1
-        existing.add(short_id)
+    with _ALBUM_SYNC_LOCK:
+        existing, paths_by_size = _existing_album_files(resolved_target)
+        content_hashes: dict[int, set[str]] = {}
+        synced_count = 0
+        total_count = 0
+        for entry in entries:
+            image_id = getattr(entry, "image_id", None)
+            content = getattr(entry, "content", None)
+            if not isinstance(image_id, str) or not image_id or not isinstance(content, bytes) or not content:
+                continue
+            total_count += 1
+            short_id = album_short_id(image_id)
+            if short_id in existing:
+                continue
+            size = len(content)
+            if size not in content_hashes:
+                content_hashes[size] = _existing_content_hashes(paths_by_size.get(size, []))
+            digest = hashlib.sha256(content).hexdigest()
+            if digest in content_hashes[size]:
+                continue
+            descriptor = getattr(entry, "descriptor", None)
+            filename = album_filename(image_id, getattr(entry, "created_at", ""),
+                                      getattr(entry, "action", ""), content,
+                                      mime_type=getattr(descriptor, "mime_type", ""))
+            if materialize_album_image(resolved_target, filename=filename, content=content):
+                synced_count += 1
+                content_hashes[size].add(digest)
+            existing.add(short_id)
 
     return {
         "path": str(resolved_target),

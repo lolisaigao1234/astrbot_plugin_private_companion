@@ -20,7 +20,7 @@ from companion_v2.agenda.planning_config import (
 from companion_v2.agenda.weather_material import planning_weather_material
 from companion_v2.execution.models import (
     Lane, ProviderBinding, SideEffect, TaskError, TaskRegistration, TaskDefinition,
-    TaskSpec, TaskResult, TERMINAL, digest, encode, encode_prompt, require, stamp,
+    TaskSpec, TaskResult, TERMINAL, digest, encode, require, stamp,
 )
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
@@ -30,6 +30,7 @@ from companion_v2.storage.generated_album import album_filename, hidden_album_id
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
 from .models import MAX_ASSET_BYTES, ReferenceRole
+from .prompt_authoring import author_daily_outfit_prompt
 
 
 KIND = "role.daily_outfit"
@@ -464,8 +465,33 @@ class DailyOutfitPhotos:
         key = self._key(context, day)
         self.app.messages.image_quota.admit_proactive(context, at)
         material = await self._materials(context, at, day, zone, settings)
-        prompt = PROMPT + "\n" + encode_prompt(material)
-        result = await self.port.generate_outfit_image(run, prompt, self._identity(context, self.app.now()))
+        identity = self._identity(context, self.app.now())
+        authored = await author_daily_outfit_prompt(
+            app=self.app,
+            port=self.port,
+            context=context,
+            material=material,
+            fallback_instruction=PROMPT,
+            identity=identity,
+            at=at,
+        )
+        prompt = authored.prompt
+        logger.debug(
+            "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
+            authored.mode, authored.backend, authored.strategy, len(prompt),
+        )
+        result = await self.port.generate_outfit_image(run, prompt, identity)
+        if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
+            # The backend generated an image. Retain its receipt and the previous
+            # photo while recording why this generation could not be displayed.
+            with self.runtime.transaction() as connection:
+                run.validate()
+                run.record_operation(result.operation_id)
+                document = self._read(key)
+                self._write(connection, key, {**document, "code": result.error_code})
+            logger.warning("Daily outfit image could not be adopted: task=%s code=%s", spec.task_id, result.error_code)
+            return TaskResult("succeeded", effect="committed", operation_id=result.operation_id,
+                              receipt_ref=result.receipt_ref)
         if result.state != "succeeded" or not result.images:
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
@@ -498,9 +524,12 @@ class DailyOutfitPhotos:
         owner = self.app.references.owner(context)
         document = self._read(self._key(context, day))
         task = self._task(document.get("task_id"))
+        code = document.get("code", "")
         state = task.state if task else "empty"
+        if state == "succeeded" and code == "host_image_limit":
+            state = "failed"
         photo = document.get("photo")
-        value = {"local_date": local_date, "state": state, "code": document.get("code", "")}
+        value = {"local_date": local_date, "state": state, "code": code}
         if photo:
             photo_hash = photo.get("content_hash")
             image_id = (daily_outfit_image_id(owner, local_date, photo_hash)

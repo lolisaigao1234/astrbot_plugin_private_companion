@@ -6,6 +6,7 @@ import re
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -17,6 +18,7 @@ CHOICES = {
     "style": {"realistic", "anime", "custom"},
     "negative_mode": {"safe_default", "merge", "replace"},
     "request_permission": {"core_only", "everyone"},
+    "image_delivery_mode": {"auto_send", "model_review"},
 }
 SUBJECT_MODES = ("character", "scene_only", "edit_preserve")
 DEFAULT_MAX_CALLS_PER_TURN = 3
@@ -78,13 +80,18 @@ _IMAGE_RULE_FOLLOWUP = re.compile(
 )
 
 
-def is_rule_image_request(value, *, has_images=False):
+def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None):
     """Return whether a rule-mode turn should get the direct-call hint.
 
-    This is a coarse, bounded prefilter, not a model substitute. False
-    positives leave the final decision with the model; false negatives omit
-    the hint but do not remove the enabled image tools.
+    When a Laya ``TurnIntentBundle`` evaluated ``media_request``, trust it
+    authoritatively so bare confirmations ("继续", "好啊", "可以", "给我发一下")
+    never false-positive as image requests. When the bundle is absent (Laya
+    disabled / ``rules_only`` / failed), fall back seamlessly to the offline
+    bounded regex prefilter.
     """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        return bundle.media_request in {"image_gen", "image_edit"}
 
     text = " ".join(str(value or "").split())
     if not text:
@@ -103,9 +110,12 @@ DEFAULTS = {
     "group_enabled": True, "request_permission": "everyone",
     "max_calls_per_turn": DEFAULT_MAX_CALLS_PER_TURN,
     "apply_fixed_prompt_only_for_character": True,
+    "enrichment_enabled": False, "enrichment_provider_id": "",
+    "enrichment_timeout_seconds": 45, "enrichment_max_tokens": 1200,
     "proactive_enabled": False, "proactive_probability": 0.35, "proactive_max_daily": 1,
     "prompt_format": "traditional", "style": "realistic", "style_prompt": "",
     "negative_mode": "safe_default", "negative_prompt": "",
+    "image_delivery_mode": "auto_send", "inspect_generated_image": False,
     "text2img_fixed_prompt": "clean composition, environmental storytelling",
     "selfie_fixed_prompt": "stable facial features, natural selfie framing",
     "edit_fixed_prompt": "preserve unedited pixels, no unrelated redesign",
@@ -137,6 +147,10 @@ def negative_prompt_defaults(values):
 
 def configuration_fields():
     def _bounds(key, value):
+        if key == "enrichment_timeout_seconds":
+            return {"minimum": 1, "maximum": 120}
+        if key == "enrichment_max_tokens":
+            return {"minimum": 256, "maximum": 4096}
         if type(value) is float:
             return {"minimum": 0, "maximum": 1}
         if type(value) is int:
@@ -164,6 +178,16 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         if type(turn_limit) is not int or (turn_limit != -1 and not 1 <= turn_limit <= 20):
             raise TaskError("image_output_configuration_invalid",
                             "max_calls_per_turn must be -1 (unlimited) or between 1 and 20")
+        for key, minimum, maximum in (("enrichment_timeout_seconds", 1, 120),
+                                      ("enrichment_max_tokens", 256, 4096)):
+            value = values.get(key, DEFAULTS[key])
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise TaskError("image_output_configuration_invalid", "invalid enrichment budget")
+        provider_id = values.get("enrichment_provider_id", "")
+        if type(provider_id) is not str or type(values.get("enrichment_enabled")) is not bool:
+            raise TaskError("image_output_configuration_invalid", "invalid enrichment provider preference")
+        if values.get("enrichment_enabled") and not provider_id.strip():
+            raise TaskError("image_output_configuration_invalid", "select an enrichment text provider before enabling it")
         if any(type(value) is str and len(value) > 4000 for value in values.values()):
             raise TaskError("image_output_configuration_invalid", "image prompt exceeds 4000 characters")
         parse_scene_presets(values.get("scene_presets_json", DEFAULTS["scene_presets_json"]))
@@ -266,7 +290,7 @@ def prompt_instruction(values):
         "没有身份参考图时，将人设中已经明确的种族、发型发色、瞳色和外貌识别点写入画面提示词，"
         "人设提供了专属角色词条和所属作品词时原样保留这些核心词，不用普通外貌描述替换；"
         "不要只写一个普通女孩或随机补成另一个角色；用户明确要求其他人物或纯风景时不套用角色外貌。"
-        "调用生图或改图工具时可通过 subject_mode 明确画面主体：角色本人入镜传 character；"
+        "调用生图或改图工具时必须通过 subject_mode 明确画面主体：角色本人入镜传 character；"
         "纯风景、纯物件、海报或不含角色传 scene_only；忠实保留原图主体与风格做局部编辑（不额外画入角色）传 edit_preserve。"
         "近期明确换装或换景优先，缺少的细节可自然创作，不把生成画面说成现实观测。"
         "自拍画面在 prompt 中写明 selfie，以便应用角色的自拍提示词。"
@@ -295,8 +319,9 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     original = SCENE_MARKER.sub("", str(arguments.get("prompt") or "")).strip()
     negative = str(arguments.get("negative_prompt") or "").strip()
     explicit = arguments.get("subject_mode")
-    if isinstance(explicit, str) and explicit in SUBJECT_MODES:
-        subject_mode = explicit
+    normalized_explicit = explicit.strip().lower() if isinstance(explicit, str) else ""
+    if normalized_explicit in SUBJECT_MODES:
+        subject_mode = normalized_explicit
     else:
         explicit_selfie = bool(_SELFIE_OR_ROLE_RE.search(original))
         excluded_character = (not explicit_selfie) and (
@@ -322,7 +347,7 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     only_for_character = bool(settings.get("apply_fixed_prompt_only_for_character", True))
     inject_fixed_prompt = (subject_mode == "character") or (not only_for_character)
     preserve_source_style = (subject_mode == "edit_preserve")
-    allow_fallback_references = (subject_mode == "character")
+    allow_fallback_references = (subject_mode == "character" and arguments.get("use_identity_reference") is not False)
     return {
         "subject_mode": subject_mode,
         "inject_fixed_prompt": inject_fixed_prompt,
@@ -361,3 +386,45 @@ def apply_prompts(arguments, action, values, *, reference_roles=()):
     # User exclusions remain attached even when replacing the system negative text.
     result["negative_prompt"] = delimiter.join(block for block in (negative, result.get("negative_prompt", "")) if block)
     return result
+
+
+def _merge_csv_tags(*parts: str) -> str:
+    """Join comma-separated prompt tags preserving first-seen order without duplicates."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in parts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for chunk in raw.split(","):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(token)
+    return ", ".join(ordered)
+
+
+def resolve_nai_negative_prompt(arguments, action, values) -> tuple[str, str]:
+    """Resolve ``(negative_text, negative_mode)`` for the NAI plugin bridge.
+
+    Aligns the 3 companion ``negative_mode`` choices with ``the NAI backend contract``:
+    - ``safe_default``: keep NAI's own UC/negative preset and merge only the
+      model's per-call exclusions (``mode="merge"``).
+    - ``merge``: merge the role's custom ``negative_prompt`` and per-call
+      exclusions on top of NAI's UC/negative preset (``mode="merge"``).
+    - ``replace``: replace NAI's default negative with the role's custom
+      ``negative_prompt`` plus per-call exclusions (``mode="replace"``).
+    """
+    settings = DEFAULTS if values is None else values
+    mode = str(settings.get("negative_mode") or "safe_default").strip()
+    user_neg = str((arguments or {}).get("negative_prompt") or "").strip()
+    role_neg = str(settings.get("negative_prompt") or "").strip()
+    if mode == "safe_default":
+        return _merge_csv_tags(user_neg), "merge"
+    if mode == "merge":
+        return _merge_csv_tags(role_neg, user_neg), "merge"
+    if mode == "replace":
+        return _merge_csv_tags(role_neg, user_neg), "replace"
+    return _merge_csv_tags(user_neg), "merge"
