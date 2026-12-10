@@ -22,6 +22,7 @@ from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.proactive.events import answered_in_chat
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
+from companion_v2.role_work.themes import THEMES
 from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
 from companion_v2.role_work.journal import JournalContext, JournalKey, JournalKind, MaterialKind
 
@@ -359,12 +360,14 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             store.apply_reaction(self.context, {"creator_weight": 0.9 - index / 100}, uploader=f"作者{index}",
                                  uploader_mid=index + 1, at=self.clock.now())
         self.assertEqual(learned("creator"), {f"作者{index}" for index in range(10)})
-        # Thirty-two topics; two age for two weeks. Twenty-six fit beside the four Seeds.
-        aged = [{"name": "关注0-0", "weight": 0.5}, {"name": "关注0-1", "weight": 0.9}]
+        # Thirty-two topics over six Themes; two age for two weeks. Twenty-six fit beside the four Seeds.
+        themes = ("food", "games", "acgn", "music", "tech", "science")
+        aged = [{"name": "关注0-0", "weight": 0.5, "theme": "food"}, {"name": "关注0-1", "weight": 0.9, "theme": "games"}]
         store.apply_reaction(self.context, {"topics": aged}, uploader=None, at=self.clock.now())
         self.clock.advance(timedelta(weeks=2))
         for page in range(1, 6):
-            topics = [{"name": f"关注{page}-{index}", "weight": 0.01 if index == 0 else 0.9} for index in range(6)]
+            topics = [{"name": f"关注{page}-{index}", "weight": 0.01 if index == 0 else 0.9, "theme": themes[index]}
+                      for index in range(6)]
             store.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
         topics = learned("topic")
         self.assertEqual(len(topics), 30)
@@ -385,6 +388,37 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             saved["items"] = [item for item in saved["items"] if item["name"] != "编程"]
             connection.execute("UPDATE runtime_metadata SET value = ? WHERE key = ?", (json.dumps(saved), row["key"]))
         self.assertIn("编程", learned("topic"))
+
+    async def test_a_watch_keeps_its_main_theme_and_interests_take_themes_from_the_fixed_list(self):
+        self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "main_theme": "food", "creator_weight": 0.8,
+            "topics": [{"name": "烤肉", "weight": 0.9, "theme": "food"}, {"name": "编程", "weight": 0.5, "theme": "TECH"},
+                       {"name": "杂谈", "weight": 0.5, "theme": "美食大全"}]}))
+        await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
+        system_prompt = self.chat.await_args.kwargs["system_prompt"]
+        for theme in ("main_theme", *THEMES):
+            self.assertIn(theme, system_prompt)
+        # No creator evidence this time, but the creator still follows her latest Watch of their work.
+        self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "main_theme": "日常", "creator_weight": 0}))
+        await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
+        watches = self.app.role_life.activities_for_role(self.life_manager.owner, state=RoleActivityState.COMPLETED)
+        self.assertEqual(sorted(watch.main_theme for watch in watches), ["food", "other"])
+        themes = {(item.kind, item.name): item.theme for item in
+                  self.app.role_interests.list(self.context, self.clock.now())}
+        self.assertEqual(themes, {("topic", "烤肉"): "food", ("topic", "编程"): "tech", ("topic", "杂谈"): "other",
+                                  ("creator", "小溪"): "other", ("topic", "日本ACGN"): None,
+                                  ("topic", "VTuber"): None, ("topic", "内容创作者"): None})
+
+    async def test_a_full_theme_evicts_only_its_own_weakest_topic_and_never_a_seed(self):
+        store = self.app.role_interests
+        first = [{"name": "游戏", "weight": 0.01, "theme": "games"}, {"name": "编程", "weight": 0.01, "theme": "food"}]
+        store.apply_reaction(self.context, {"topics": first}, uploader=None, at=self.clock.now())
+        for index in range(9):
+            topic = {"name": f"美食{index}", "weight": 0.9 - index / 20, "theme": "food"}
+            store.apply_reaction(self.context, {"topics": [topic]}, uploader=None, at=self.clock.now())
+        themes = {item.name: item.theme for item in store.list(self.context, self.clock.now())}
+        self.assertEqual({name for name, theme in themes.items() if theme == "food"},
+                         {"编程", *(f"美食{index}" for index in range(8))})
+        self.assertEqual(themes["游戏"], "games")
 
     async def test_an_interrupted_evidence_write_rolls_back_the_watch_and_can_be_retried(self):
         store = self.app.role_interests

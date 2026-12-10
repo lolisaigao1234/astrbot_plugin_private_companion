@@ -9,6 +9,7 @@ from companion_v2.role_work.life.configuration import (
     MAX_INTEREST_NAME, SEED_FIELD_ID, LifeConfigurationOwner, configuration_fields, parse_interest_seeds, target_for,
 )
 from companion_v2.role_work.state.ownership import role_owner
+from companion_v2.role_work.themes import OTHER, theme_of
 
 SEED_FIELD = next(field for field in configuration_fields() if field.field_id == SEED_FIELD_ID)
 WEEK = timedelta(weeks=1)
@@ -16,6 +17,8 @@ CONTEXT_LIMIT = 6
 # Topics and creators are capped separately, so a burst of one never evicts the other.
 TOPIC_LIMIT = 30
 CREATOR_LIMIT = 10
+# A full Theme evicts its own weakest topic, so one subject cannot fill the topic limit.
+THEME_TOPIC_LIMIT = 8
 SEED_WEIGHT = 0.6
 # Each piece of evidence closes this share of the gap to 1, so repeated evidence outranks a one-off.
 EVIDENCE_STRENGTH = 0.3
@@ -46,6 +49,8 @@ class Interest:
     state: str
     uploader_mid: int | None = None
     ambiguous_creator: bool = False
+    # Seeds start without a Theme; evidence gives an Interest the Theme of its latest Reaction.
+    theme: str | None = None
 
     @property
     def key(self):
@@ -63,6 +68,7 @@ class Interest:
         return replace(self, name=prior.name if self.kind == "topic" else self.name,
                        uploader_mid=self.uploader_mid or prior.uploader_mid,
                        ambiguous_creator=self.ambiguous_creator or prior.ambiguous_creator,
+                       theme=self.theme or prior.theme,
                        weight=1 - (1 - self.at(at).weight) * (1 - prior.at(at).weight), last_evidence=at,
                        evidence_count=count, state="active" if active else self.state)
 
@@ -86,25 +92,29 @@ def _record_interest(items, signal):
     items[signal.key] = signal
 
 
+def main_theme(verdict):
+    return theme_of(verdict.get("main_theme"))
+
+
 def _reaction_evidence(verdict, uploader):
     """One positive signal per topic/creator from this Reaction, regardless of actions."""
     signals = {}
 
-    def add(kind, name, weight):
+    def add(kind, name, weight, theme):
         if not isinstance(name, str) or type(weight) not in (int, float) or not 0 < weight <= 1:
             return
         name = " ".join(name.split())
         if 0 < len(name) <= MAX_INTEREST_NAME:
             key = _key(kind, name)
-            label, previous = signals.get(key, (name, 0))
-            signals[key] = label, max(previous, weight)
+            label, previous, previous_theme = signals.get(key, (name, 0, theme))
+            signals[key] = label, max(previous, weight), previous_theme
 
     topics = verdict.get("topics")
     if isinstance(topics, list):
         for topic in topics[:6]:
             if isinstance(topic, dict):
-                add("topic", topic.get("name"), topic.get("weight"))
-    add("creator", uploader, verdict.get("creator_weight"))
+                add("topic", topic.get("name"), topic.get("weight"), theme_of(topic.get("theme")))
+    add("creator", uploader, verdict.get("creator_weight"), main_theme(verdict))
     return signals
 
 
@@ -127,12 +137,18 @@ def _restore_seeds(items, seeds, previous, at):
 
 
 def _evict(items, seeds, at):
-    """Keep every Seed and the strongest other Interests within each kind's limit."""
+    """Keep every Seed, then the strongest other topics of each Theme, then the strongest of each kind."""
     kept = {item.key for item in items.values() if any(_is_seed(item, seed) for seed in seeds)}
+
+    def strongest(group):
+        return sorted((item for item in items.values() if item.key not in kept and group(item)),
+                      key=lambda item: (item.at(at).weight, item.last_evidence), reverse=True)
+
+    for theme in {item.theme or OTHER for item in items.values() if item.kind == "topic"}:
+        for item in strongest(lambda item: item.kind == "topic" and (item.theme or OTHER) == theme)[THEME_TOPIC_LIMIT:]:
+            del items[item.key]
     for kind, limit in (("topic", TOPIC_LIMIT), ("creator", CREATOR_LIMIT)):
-        others = sorted((item for item in items.values() if item.kind == kind and item.key not in kept),
-                        key=lambda item: (item.at(at).weight, item.last_evidence), reverse=True)
-        for item in others[max(limit - sum(key[0] == kind for key in kept), 0):]:
+        for item in strongest(lambda item: item.kind == kind)[max(limit - sum(key[0] == kind for key in kept), 0):]:
             del items[item.key]
     return items
 
@@ -176,9 +192,9 @@ class RoleInterests:
         snapshot = self.settings.read(target, (SEED_FIELD,))
         return parse_interest_seeds(snapshot.fields[SEED_FIELD_ID].value)
 
-    def _update(self, context, at, evidence, uploader_mid=None):
+    def _update(self, context, at, evidence, uploader_mid=None, creator=None):
         key = "role.interests.v1:" + digest(role_owner(context))
-        if not evidence:
+        if not evidence and creator is None:
             previous, items = self._read(key)
             seeds = self._seeds(context)
             if previous == seeds and _evict(_restore_seeds(dict(items), seeds, previous, at), seeds, at) == items:
@@ -188,9 +204,17 @@ class RoleInterests:
             previous, items = self._read(key)
             seeds = self._seeds(context)
             items = _restore_seeds(items, seeds, previous, at)
-            for (kind, _), (name, weight) in evidence.items():
+            for (kind, _), (name, weight, theme) in evidence.items():
                 mid = uploader_mid if kind == "creator" else None
-                _record_interest(items, Interest(kind, name, weight * EVIDENCE_STRENGTH, at, 1, "trial", mid))
+                _record_interest(items, Interest(kind, name, weight * EVIDENCE_STRENGTH, at, 1, "trial", mid,
+                                                 theme=theme))
+            if creator is not None:
+                # A creator follows the Main Theme of her latest Watch of their work, even without new evidence.
+                name, theme = creator
+                mids = {item.uploader_mid for item in items.values() if item.kind == "creator" and item.name == name}
+                mid = uploader_mid if uploader_mid is not None or len(mids) != 1 else mids.pop()
+                if (found := _key("creator", name, mid)) in items:
+                    items[found] = replace(items[found], theme=theme)
             items = _evict(items, seeds, at)
             payload = encode({"seeds": seeds, "items": list(items.values())})
             connection.execute("""INSERT INTO runtime_metadata (key, value) VALUES (?, ?)
@@ -203,7 +227,9 @@ class RoleInterests:
                       key=lambda item: (item.weight, item.last_evidence), reverse=True)
 
     def apply_reaction(self, context, verdict, *, uploader, at, uploader_mid=None):
-        self._update(context, at, _reaction_evidence(verdict, uploader), _uploader_mid(uploader_mid))
+        name = " ".join(uploader.split()) if isinstance(uploader, str) else ""
+        creator = (name, main_theme(verdict)) if 0 < len(name) <= MAX_INTEREST_NAME else None
+        self._update(context, at, _reaction_evidence(verdict, uploader), _uploader_mid(uploader_mid), creator)
 
     def capture(self, context, at):
         recent = [[item.kind, item.name] for item in self.list(context, at) if item.state != "fading"][:CONTEXT_LIMIT]
