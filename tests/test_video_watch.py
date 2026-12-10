@@ -408,6 +408,25 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                   ("creator", "小溪"): "other", ("topic", "日本ACGN"): None,
                                   ("topic", "VTuber"): None, ("topic", "内容创作者"): None})
 
+    async def test_a_theme_rests_once_it_takes_more_than_its_share_of_recent_watches(self):
+        page = 0
+
+        async def watch(*themes):
+            nonlocal page
+            for theme in themes:
+                page += 1
+                self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "main_theme": theme}))
+                await self.api.react(NOTES, {**META, "page": page}, unified_msg_origin=ORIGIN)
+            return self.app.role_interests.resting_themes(self.context)
+
+        self.assertEqual(await watch("games", "food", "food", "food"), frozenset())
+        self.assertEqual(await watch("food"), {"food"})
+        others = ("games", "music", "tech", "science", "travel", "vlog") * 2 + ("film",)
+        # Twenty Watches with six about food; the next food Watch pushes the oldest, a games Watch, out.
+        self.assertEqual(await watch("food", "food", *others), frozenset())
+        self.assertEqual(self.app.role_interests.recent_main_themes(self.context)[:2], ("film", "vlog"))
+        self.assertEqual(await watch("food"), {"food"})
+
     async def test_a_full_theme_evicts_only_its_own_weakest_topic_and_never_a_seed(self):
         store = self.app.role_interests
         first = [{"name": "游戏", "weight": 0.01, "theme": "games"}, {"name": "编程", "weight": 0.01, "theme": "food"}]

@@ -9,7 +9,7 @@ from companion_v2.role_work.life.configuration import (
     MAX_INTEREST_NAME, SEED_FIELD_ID, LifeConfigurationOwner, configuration_fields, parse_interest_seeds, target_for,
 )
 from companion_v2.role_work.state.ownership import role_owner
-from companion_v2.role_work.themes import OTHER, theme_of
+from companion_v2.role_work.themes import OTHER, THEMES, theme_of
 
 SEED_FIELD = next(field for field in configuration_fields() if field.field_id == SEED_FIELD_ID)
 WEEK = timedelta(weeks=1)
@@ -22,6 +22,11 @@ THEME_TOPIC_LIMIT = 8
 SEED_WEIGHT = 0.6
 # Each piece of evidence closes this share of the gap to 1, so repeated evidence outranks a one-off.
 EVIDENCE_STRENGTH = 0.3
+# A Theme rests while it holds more than this share of her last Watches with a Main Theme,
+# once there are at least THEME_MINIMUM of them.
+THEME_WINDOW = 20
+RESTING_SHARE = 0.3
+THEME_MINIMUM = 5
 
 
 def _key(kind, name, uploader_mid=None):
@@ -153,6 +158,13 @@ def _evict(items, seeds, at):
     return items
 
 
+def _rests(item, seeds, resting):
+    """A Seed without a Theme never rests; other Interests from before Themes count as other."""
+    if item.theme is None and any(_is_seed(item, seed) for seed in seeds):
+        return False
+    return (item.theme or OTHER) in resting
+
+
 def interest_block(snapshot, context):
     if snapshot is None:
         return ""
@@ -221,19 +233,35 @@ class RoleInterests:
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, payload))
         return items
 
-    def list(self, context, at):
+    def list(self, context, at, *, resting=frozenset()):
         items = self._update(context, at, {})
-        return sorted((item.at(at) for item in items.values()),
+        seeds = self._seeds(context) if resting else ()
+        return sorted((item.at(at) for item in items.values() if not _rests(item, seeds, resting)),
                       key=lambda item: (item.weight, item.last_evidence), reverse=True)
+
+    def recent_main_themes(self, context):
+        """Main Themes of her latest Watches that have one, newest first."""
+        rows = self.runtime.read_all("""SELECT json_extract(record_json, '$.main_theme') AS theme FROM role_activities
+            WHERE owner_key = ? AND state = 'completed' AND json_extract(record_json, '$.work.kind') = 'video_watch'
+            AND json_extract(record_json, '$.main_theme') IS NOT NULL
+            ORDER BY updated_at DESC, rowid DESC LIMIT ?""", (digest(role_owner(context)), THEME_WINDOW))
+        return tuple(row["theme"] for row in rows if row["theme"] in THEMES)
+
+    def resting_themes(self, context):
+        recent = self.recent_main_themes(context)
+        if len(recent) < THEME_MINIMUM:
+            return frozenset()
+        return frozenset(theme for theme in recent if recent.count(theme) / len(recent) > RESTING_SHARE)
 
     def apply_reaction(self, context, verdict, *, uploader, at, uploader_mid=None):
         name = " ".join(uploader.split()) if isinstance(uploader, str) else ""
         creator = (name, main_theme(verdict)) if 0 < len(name) <= MAX_INTEREST_NAME else None
         self._update(context, at, _reaction_evidence(verdict, uploader), _uploader_mid(uploader_mid), creator)
 
-    def capture(self, context, at):
-        recent = [[item.kind, item.name] for item in self.list(context, at) if item.state != "fading"][:CONTEXT_LIMIT]
+    def capture(self, context, at, *, resting=frozenset()):
+        recent = [[item.kind, item.name] for item in self.list(context, at, resting=resting)
+                  if item.state != "fading"][:CONTEXT_LIMIT]
         return {"owner": digest(role_owner(context)), "items": recent} if recent else None
 
-    def context_block(self, context, at):
-        return interest_block(self.capture(context, at), context)
+    def context_block(self, context, at, *, resting=frozenset()):
+        return interest_block(self.capture(context, at, resting=resting), context)

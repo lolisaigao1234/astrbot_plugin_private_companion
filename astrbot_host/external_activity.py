@@ -235,7 +235,8 @@ class ExternalActivityHost:
         except TaskError:
             return []
         app = session.application
-        interests = app.role_interests.list(routine.context, app.now())
+        store = app.role_interests
+        interests = store.list(routine.context, app.now(), resting=store.resting_themes(routine.context))
         keywords = []
         seen = set()
         for state, limit in (("active", 3), ("trial", 1)):
@@ -259,12 +260,13 @@ class ExternalActivityHost:
             app, context = session.application, routine.context
             await self._verify_watch_role(session, routine, context)
             profile = app.gateway.role_reference.instruction(context, app.now()) or routine.instruction
-            interests = app.role_interests.context_block(context, app.now())
+            resting = app.role_interests.resting_themes(context)
+            interests = app.role_interests.context_block(context, app.now(), resting=resting)
             provider_id = _session_provider_id(session)
             provider = self.controller.context.get_provider_by_id(provider_id) if provider_id else None
             if not callable(getattr(provider, "text_chat", None)):
                 return {"pick": None, "reason": ""}
-            choice = await choose_watch(provider, profile, interests, candidates)
+            choice = await choose_watch(provider, profile, interests, candidates, resting)
             await self._verify_watch_role(session, routine, context)
             return choice
         except TaskError:

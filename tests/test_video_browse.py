@@ -50,6 +50,31 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.clock.advance(timedelta(days=30))
         self.assertEqual(await self.api.search_keywords(), [])
 
+    async def test_a_resting_theme_leaves_search_and_the_skim_interests_but_not_the_candidates(self):
+        verdict = {"reaction": "好香。", "like": True, "favorite": False, "follow": False, "main_theme": "food",
+                   "topics": [{"name": "烤肉", "weight": 0.9, "theme": "food"}], "creator_weight": 0.8}
+        meta = {"bvid": "BV1xx411c7mF", "title": "烤肉", "uploader": "大厨", "uploader_mid": 7, "duration": 60,
+                "tags": [], "source": "chat", "url": "https://www.bilibili.com/video/BV1xx411c7mF"}
+        self.app.role_interests.apply_reaction(self.context, {"topics": [
+            {"name": "环境声音", "weight": 0.8, "theme": "music"}]}, uploader=None, at=self.clock.now())
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            chat.return_value = NS(completion_text=json.dumps(verdict))
+            for page in range(1, 6):
+                await self.api.react("笔记", {**meta, "page": page}, unified_msg_origin="qq-main:FriendMessage:200")
+            keywords = await self.api.search_keywords()
+            chat.return_value = NS(completion_text=json.dumps({"pick": CANDIDATE["id"], "reason": "想听雨。"}))
+            self.assertEqual((await self.api.decide_skim([{**CANDIDATE, "uploader": "大厨"}]))["pick"], CANDIDATE["id"])
+        self.assertFalse({"烤肉", "大厨"} & set(keywords))
+        self.assertEqual((len(keywords), keywords[-1]), (4, "环境声音"))
+        sent = chat.await_args.kwargs
+        self.assertIn("美食", sent["system_prompt"])
+        interests = json.loads(sent["prompt"])["interests"]
+        self.assertIn("环境声音", interests)
+        self.assertIn("编程", interests)
+        self.assertNotIn("烤肉", interests)
+        self.assertNotIn("大厨", interests)
+        self.assertIn("大厨", sent["prompt"])
+
     async def test_persona_chooses_from_the_supplied_skim(self):
         second = {**CANDIDATE, "id": "BV1xx411c7mE", "title": "屋檐滴水", "source": "search",
                   "transcript_kind": "ai_summary", "transcript": "不同屋檐的声音。"}
