@@ -6,14 +6,19 @@ import json
 
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt
 from companion_v2.role_work.life.configuration import (
-    MAX_INTERESTS, MAX_INTEREST_NAME, SEED_FIELD_ID, LifeConfigurationOwner,
-    configuration_fields, parse_interest_seeds, target_for,
+    MAX_INTEREST_NAME, SEED_FIELD_ID, LifeConfigurationOwner, configuration_fields, parse_interest_seeds, target_for,
 )
 from companion_v2.role_work.state.ownership import role_owner
 
 SEED_FIELD = next(field for field in configuration_fields() if field.field_id == SEED_FIELD_ID)
 WEEK = timedelta(weeks=1)
 CONTEXT_LIMIT = 6
+# Topics and creators are capped separately, so a burst of one never evicts the other.
+TOPIC_LIMIT = 30
+CREATOR_LIMIT = 10
+SEED_WEIGHT = 0.6
+# Each piece of evidence closes this share of the gap to 1, so repeated evidence outranks a one-off.
+EVIDENCE_STRENGTH = 0.3
 
 
 def _key(kind, name, uploader_mid=None):
@@ -58,7 +63,7 @@ class Interest:
         return replace(self, name=prior.name if self.kind == "topic" else self.name,
                        uploader_mid=self.uploader_mid or prior.uploader_mid,
                        ambiguous_creator=self.ambiguous_creator or prior.ambiguous_creator,
-                       weight=max(self.at(at).weight, prior.at(at).weight), last_evidence=at,
+                       weight=1 - (1 - self.at(at).weight) * (1 - prior.at(at).weight), last_evidence=at,
                        evidence_count=count, state="active" if active else self.state)
 
 
@@ -101,6 +106,35 @@ def _reaction_evidence(verdict, uploader):
                 add("topic", topic.get("name"), topic.get("weight"))
     add("creator", uploader, verdict.get("creator_weight"))
     return signals
+
+
+def _is_seed(item, seed):
+    kind, name = seed
+    # A creator Seed stays itself after its evidence moves to the uploader's MID.
+    return item.kind == kind and (item.name.casefold() == name.casefold() if kind == "topic" else item.name == name)
+
+
+def _restore_seeds(items, seeds, previous, at):
+    """Drop unconfigured Seeds that never gained evidence and bring back any configured Seed that is missing."""
+    configured = {_key(kind, name) for kind, name in seeds}
+    for removed in {_key(kind, name) for kind, name in previous} - configured:
+        if removed in items and items[removed].evidence_count == 0:
+            del items[removed]
+    for kind, name in seeds:
+        if not any(_is_seed(item, (kind, name)) for item in items.values()):
+            items[_key(kind, name)] = Interest(kind, name, SEED_WEIGHT, at, 0, "active")
+    return items
+
+
+def _evict(items, seeds, at):
+    """Keep every Seed and the strongest other Interests within each kind's limit."""
+    kept = {item.key for item in items.values() if any(_is_seed(item, seed) for seed in seeds)}
+    for kind, limit in (("topic", TOPIC_LIMIT), ("creator", CREATOR_LIMIT)):
+        others = sorted((item for item in items.values() if item.kind == kind and item.key not in kept),
+                        key=lambda item: (item.at(at).weight, item.last_evidence), reverse=True)
+        for item in others[max(limit - sum(key[0] == kind for key in kept), 0):]:
+            del items[item.key]
+    return items
 
 
 def interest_block(snapshot, context):
@@ -146,30 +180,18 @@ class RoleInterests:
         key = "role.interests.v1:" + digest(role_owner(context))
         if not evidence:
             previous, items = self._read(key)
-            if previous == self._seeds(context):
+            seeds = self._seeds(context)
+            if previous == seeds and _evict(_restore_seeds(dict(items), seeds, previous, at), seeds, at) == items:
                 return items
 
         with self.runtime.transaction() as connection:
             previous, items = self._read(key)
             seeds = self._seeds(context)
-            # Remember the configured set even after eviction, so a read cannot revive a seed.
-            configured = {_key(kind, name): name for kind, name in seeds}
-            old = {_key(kind, name) for kind, name in previous}
-            for removed in old - configured.keys():
-                item = items.get(removed)
-                if item and item.evidence_count == 0:
-                    del items[removed]
-            for seed, name in configured.items():
-                if seed in old:
-                    continue
-                _record_interest(items, Interest(seed[0], name, 0.6, at, 0, "active"))
+            items = _restore_seeds(items, seeds, previous, at)
             for (kind, _), (name, weight) in evidence.items():
                 mid = uploader_mid if kind == "creator" else None
-                _record_interest(items, Interest(kind, name, weight, at, 1, "trial", mid))
-            if len(items) > MAX_INTERESTS:
-                strongest = sorted(items.values(), key=lambda item: (item.at(at).weight, item.last_evidence),
-                                   reverse=True)[:MAX_INTERESTS]
-                items = {item.key: item for item in strongest}
+                _record_interest(items, Interest(kind, name, weight * EVIDENCE_STRENGTH, at, 1, "trial", mid))
+            items = _evict(items, seeds, at)
             payload = encode({"seeds": seeds, "items": list(items.values())})
             connection.execute("""INSERT INTO runtime_metadata (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, payload))

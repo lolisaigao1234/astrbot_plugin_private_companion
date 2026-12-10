@@ -207,23 +207,25 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reopened.react("另一份笔记", META, unified_msg_origin=ORIGIN), VERDICT)
         first = interests()
         topic, creator = first["topic", "雨声采样"], first["creator", "小溪"]
-        self.assertEqual((topic.state, topic.evidence_count, topic.weight), ("trial", 1, 0.8))
+        self.assertEqual((topic.state, topic.evidence_count), ("trial", 1))
+        self.assertAlmostEqual(topic.weight, 0.24)
         self.assertEqual((creator.state, creator.evidence_count), ("trial", 1))
         self.assertNotIn(("topic", "音乐"), first)
         self.assertEqual(topic.last_evidence, self.clock.now())
         self.clock.advance(timedelta(weeks=1))
-        self.assertAlmostEqual(interests()["topic", "雨声采样"].weight, 0.72)
+        self.assertAlmostEqual(interests()["topic", "雨声采样"].weight, 0.216)
         self.chat.return_value = verdict(0.2)
         await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
         second = interests()["topic", "雨声采样"]
-        self.assertAlmostEqual(second.weight, 0.72)
+        self.assertAlmostEqual(second.weight, 1 - 0.94 * 0.784)
         self.assertEqual((second.evidence_count, second.state), (2, "trial"))
         self.chat.return_value = verdict(0.95)
         await self.api.react(NOTES, {**META, "page": 4, "title": "新雨声", "uploader": "溪流",
                                      "uploader_mid": "123"}, unified_msg_origin=ORIGIN)
         result = interests()
         third = result["topic", "雨声采样"]
-        self.assertEqual((third.evidence_count, third.state, third.weight), (3, "active", 0.95))
+        self.assertEqual((third.evidence_count, third.state), (3, "active"))
+        self.assertAlmostEqual(third.weight, 1 - 0.715 * (1 - second.weight))
         creator = result["creator", "溪流"]
         self.assertEqual((creator.uploader_mid, creator.evidence_count, creator.state), (123, 3, "active"))
         self.assertNotIn(("creator", "小溪"), result)
@@ -258,8 +260,8 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         del report["uploader_mid"]
         await self.api.react(NOTES, report, unified_msg_origin=ORIGIN)
         creator, = store.list(self.context, at)
-        self.assertEqual((creator.uploader_mid, creator.state, creator.evidence_count, creator.weight),
-                         (123, "active", 3, 0.6))
+        self.assertEqual((creator.uploader_mid, creator.state, creator.evidence_count), (123, "active", 3))
+        self.assertAlmostEqual(creator.weight, 1 - 0.85 * 0.85 * 0.4)
 
         self.window_personas[ORIGIN] = "second"
         self.native.selections["qq-main"] = "second"
@@ -329,25 +331,60 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         restarted = UnifiedCompanionExtensionAPI(self.controller)
         self.assertEqual(await restarted.react("重启后重试", META, unified_msg_origin=ORIGIN), VERDICT)
         items = session.application.role_interests.list(restored_context, self.clock.now())
-        learned = [(item.kind, item.name, item.weight, item.evidence_count) for item in items if item.evidence_count]
-        self.assertEqual(learned, [("topic", "Field Recording", 0.8, 1)])
+        learned = [(item.kind, item.name, round(item.weight, 6), item.evidence_count)
+                   for item in items if item.evidence_count]
+        self.assertEqual(learned, [("topic", "Field Recording", 0.24, 1)])
         self.chat.assert_awaited_once()
 
-    async def test_weak_and_stale_topics_leave_the_role_at_the_cap(self):
-        # Forty-two topics from seven Watches. The first six age for two weeks.
-        for page in range(7):
-            if page == 1:
-                self.clock.advance(timedelta(weeks=2))
-            topics = [{"name": f"关注{page}-{index}", "weight": 0.01 if index == 0 else 0.9}
-                      for index in range(6)]
-            self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "topics": topics}))
-            await self.api.react(NOTES, {**META, "page": page + 1}, unified_msg_origin=ORIGIN)
-        interests = self.app.role_interests.list(self.context, self.clock.now())
-        names = {item.name for item in interests}
-        self.assertEqual(len(names), 40)
-        self.assertNotIn("关注0-0", names)
-        self.assertIn("关注0-1", names)
-        self.assertIn("关注6-5", names)
+    async def test_repeated_evidence_outranks_a_one_off_and_stays_below_one(self):
+        store = self.app.role_interests
+        store.apply_reaction(self.context, {"topics": [{"name": "一次", "weight": 1}]}, uploader=None, at=self.clock.now())
+        weights = []
+        for _ in range(30):
+            store.apply_reaction(self.context, {"topics": [{"name": "常看", "weight": 1}]},
+                                 uploader=None, at=self.clock.now())
+            weights.append({item.name: item.weight for item in store.list(self.context, self.clock.now())}["常看"])
+        self.assertEqual(weights, sorted(set(weights)))
+        self.assertLess(weights[-1], 1)
+        names = [item.name for item in store.list(self.context, self.clock.now())]
+        self.assertLess(names.index("常看"), names.index("一次"))
+
+    async def test_seeds_stay_and_topics_and_creators_are_evicted_within_their_own_limits(self):
+        store, seeds = self.app.role_interests, {"日本ACGN", "VTuber", "内容创作者", "编程"}
+
+        def learned(kind):
+            return {item.name for item in store.list(self.context, self.clock.now()) if item.kind == kind}
+
+        for index in range(12):
+            store.apply_reaction(self.context, {"creator_weight": 0.9 - index / 100}, uploader=f"作者{index}",
+                                 uploader_mid=index + 1, at=self.clock.now())
+        self.assertEqual(learned("creator"), {f"作者{index}" for index in range(10)})
+        # Thirty-two topics; two age for two weeks. Twenty-six fit beside the four Seeds.
+        aged = [{"name": "关注0-0", "weight": 0.5}, {"name": "关注0-1", "weight": 0.9}]
+        store.apply_reaction(self.context, {"topics": aged}, uploader=None, at=self.clock.now())
+        self.clock.advance(timedelta(weeks=2))
+        for page in range(1, 6):
+            topics = [{"name": f"关注{page}-{index}", "weight": 0.01 if index == 0 else 0.9} for index in range(6)]
+            store.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        topics = learned("topic")
+        self.assertEqual(len(topics), 30)
+        self.assertLessEqual(seeds, topics)
+        self.assertIn("关注0-1", topics)
+        self.assertIn("关注5-5", topics)
+        self.assertFalse({"关注0-0", "关注3-0"} & topics)
+        self.assertEqual(len(learned("creator")), 10)
+        store.apply_reaction(self.context, {"creator_weight": 1}, uploader="新作者", uploader_mid=99, at=self.clock.now())
+        self.assertIn("新作者", learned("creator"))
+        self.assertEqual(learned("topic"), topics)
+
+        # A Seed evicted by an older version comes back on the next read.
+        with self.controller.runtime.transaction() as connection:
+            row, = connection.execute(
+                "SELECT key, value FROM runtime_metadata WHERE key LIKE 'role.interests.v1:%'")
+            saved = json.loads(row["value"])
+            saved["items"] = [item for item in saved["items"] if item["name"] != "编程"]
+            connection.execute("UPDATE runtime_metadata SET value = ? WHERE key = ?", (json.dumps(saved), row["key"]))
+        self.assertIn("编程", learned("topic"))
 
     async def test_an_interrupted_evidence_write_rolls_back_the_watch_and_can_be_retried(self):
         store = self.app.role_interests
