@@ -267,17 +267,26 @@ class RoleInterests:
         for item in self.list(context, at, resting=self.resting_themes(context)):
             if item.kind != "topic":
                 continue
-            if (theme := _theme(item, seeds)) is None:
-                (faded if item.state == "fading" else themeless).append(item)
-            elif item.state != "fading":
+            theme = _theme(item, seeds)
+            if item.state == "fading":
+                if any(_is_seed(item, seed) for seed in seeds):
+                    faded.append((theme, item))
+            elif theme is None:
+                themeless.append(item)
+            else:
                 strongest.setdefault(theme, item)
         themes = list(strongest)[:SEARCH_THEMES]
         # Each theme-less Seed is its own subject: they fill missing Themes, then explore first.
         main = [strongest[theme] for theme in themes] + themeless[:SEARCH_THEMES - len(themes)]
-        # Seeds are never forgotten, so even a fading one explores; the choice rotates hourly.
-        themeless = themeless[SEARCH_THEMES - len(themes):] + faded
-        explore = themeless[int(at.timestamp() // 3600) % len(themeless)] if themeless else None
-        if explore is None and (others := [theme for theme in strongest if theme not in themes]):
+        themeless = themeless[SEARCH_THEMES - len(themes):]
+        # Then the Theme she Watched least recently; Seeds are never forgotten, so a fading one explores last.
+        faded = [item for theme, item in faded if theme not in themes]
+        others = [theme for theme in strongest if theme not in themes]
+        explore = None
+        if themeless or not others and faded:
+            pool = themeless or faded
+            explore = pool[int(at.timestamp() // 3600) % len(pool)]
+        elif others:
             recent = self.recent_main_themes(context)
             explore = strongest[max(others, key=lambda theme: (
                 recent.index(theme) if theme in recent else len(recent), strongest[theme].weight))]

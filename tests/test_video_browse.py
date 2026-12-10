@@ -53,7 +53,12 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "内容创作者"])
         # Everything fades after 30 days without evidence, but a Seed is never forgotten and still explores.
         self.clock.advance(timedelta(days=30))
-        self.assertEqual(await self.api.search_keywords(), ["内容创作者"])
+        self.assertIn(await self.api.search_keywords(), [["编程"], ["VTuber"], ["日本ACGN"], ["内容创作者"]])
+        # A fading Seed explores only when no active Theme is left over.
+        topics = [{"name": f"话题{theme}", "weight": 1 - index / 10, "theme": theme}
+                  for index, theme in enumerate(("food", "games", "music", "film"))]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        self.assertEqual(await self.api.search_keywords(), ["话题food", "话题games", "话题music", "话题film"])
 
     async def test_the_explore_keyword_rotates_among_seeds_without_a_theme(self):
         topics = [{"name": f"话题{theme}", "weight": 0.9, "theme": theme} for theme in ("tech", "music", "games")]
