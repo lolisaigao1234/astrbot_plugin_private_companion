@@ -263,18 +263,20 @@ class RoleInterests:
     def search_keywords(self, context, at):
         """One keyword from each of her up to three strongest Themes, then one explore keyword."""
         seeds = self._seeds(context)
-        strongest, themeless = {}, []
+        strongest, themeless, faded = {}, [], []
         for item in self.list(context, at, resting=self.resting_themes(context)):
-            if item.kind == "topic" and item.state != "fading":
-                if (theme := _theme(item, seeds)) is None:
-                    themeless.append(item)
-                else:
-                    strongest.setdefault(theme, item)
+            if item.kind != "topic":
+                continue
+            if (theme := _theme(item, seeds)) is None:
+                (faded if item.state == "fading" else themeless).append(item)
+            elif item.state != "fading":
+                strongest.setdefault(theme, item)
         themes = list(strongest)[:SEARCH_THEMES]
         # Each theme-less Seed is its own subject: they fill missing Themes, then explore first.
         main = [strongest[theme] for theme in themes] + themeless[:SEARCH_THEMES - len(themes)]
-        themeless = themeless[SEARCH_THEMES - len(themes):]
-        explore = themeless[0] if themeless else None
+        # Seeds are never forgotten, so even a fading one explores; the choice rotates hourly.
+        themeless = themeless[SEARCH_THEMES - len(themes):] + faded
+        explore = themeless[int(at.timestamp() // 3600) % len(themeless)] if themeless else None
         if explore is None and (others := [theme for theme in strongest if theme not in themes]):
             recent = self.recent_main_themes(context)
             explore = strongest[max(others, key=lambda theme: (

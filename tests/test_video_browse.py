@@ -51,8 +51,20 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                                                uploader="小溪", at=self.clock.now())
         # 内容创作者 is the only Seed still without a Theme, so it is the explore keyword.
         self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "内容创作者"])
+        # Everything fades after 30 days without evidence, but a Seed is never forgotten and still explores.
         self.clock.advance(timedelta(days=30))
-        self.assertEqual(await self.api.search_keywords(), [])
+        self.assertEqual(await self.api.search_keywords(), ["内容创作者"])
+
+    async def test_the_explore_keyword_rotates_among_seeds_without_a_theme(self):
+        topics = [{"name": f"话题{theme}", "weight": 0.9, "theme": theme} for theme in ("tech", "music", "games")]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        explored = set()
+        for _ in range(4):
+            keywords = await self.api.search_keywords()
+            self.assertEqual(keywords[:3], ["话题tech", "话题music", "话题games"])
+            explored.add(keywords[3])
+            self.clock.advance(timedelta(hours=1))
+        self.assertEqual(explored, {"日本ACGN", "VTuber", "内容创作者", "编程"})
 
     async def test_without_a_themeless_seed_search_explores_the_theme_she_watched_least_recently(self):
         topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "VTuber", "weight": 0.9, "theme": "vtuber"},
