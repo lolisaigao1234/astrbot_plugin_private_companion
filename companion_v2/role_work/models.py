@@ -7,6 +7,7 @@ from datetime import datetime
 from enum import Enum
 
 from companion_v2.foundation.refs import AssetRef, ReferenceValidationError, RoleOwnerRef, ScopeRef, SourceRef, normalize_utc
+from .themes import THEMES
 from .work_models import RoleWorkSpec
 
 
@@ -165,6 +166,13 @@ class VideoWatchActivity(RoleActivity):
     like: bool = False
     favorite: bool = False
     follow: bool = False
+    # The one Theme this Watch counts toward; Watches recorded before Themes have none.
+    main_theme: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.main_theme is not None and self.main_theme not in THEMES:
+            raise ReferenceValidationError("a Watch's Main Theme must come from the fixed Theme list")
 
     @property
     def subjective_reflection(self):

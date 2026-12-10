@@ -41,14 +41,77 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.manager.configure(self.operator, {"changes": {"enabled": enabled},
             "edit_token": status["edit_token"], "operation_key": f"browse-life-{enabled}"})
 
-    async def test_search_offers_strongest_active_interests_and_one_trial(self):
-        topics = [{"name": "编程", "weight": 0.95}, {"name": "VTuber", "weight": 0.85},
-                  {"name": "日本ACGN", "weight": 0.75}, {"name": "环境声音", "weight": 0.8}]
-        self.app.role_interests.apply_reaction(self.context, {"topics": topics, "creator_weight": 0.7},
+    async def test_search_spreads_over_the_strongest_themes_and_explores_a_seed_never_a_creator(self):
+        # Before any Theme is known, each theme-less Seed is its own subject.
+        self.assertCountEqual(await self.api.search_keywords(), ["日本ACGN", "VTuber", "内容创作者", "编程"])
+        topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "算法", "weight": 0.9, "theme": "tech"},
+                  {"name": "VTuber", "weight": 0.9, "theme": "vtuber"}, {"name": "日本ACGN", "weight": 0.8, "theme": "acgn"},
+                  {"name": "环境声音", "weight": 0.7, "theme": "music"}]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics, "creator_weight": 1.0},
                                                uploader="小溪", at=self.clock.now())
-        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "环境声音"])
+        # 内容创作者 is the only Seed still without a Theme, so it is the explore keyword.
+        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "内容创作者"])
+        # Everything fades after 30 days without evidence, but a Seed is never forgotten and still explores.
         self.clock.advance(timedelta(days=30))
-        self.assertEqual(await self.api.search_keywords(), [])
+        self.assertIn(await self.api.search_keywords(), [["编程"], ["VTuber"], ["日本ACGN"], ["内容创作者"]])
+        # A fading Seed explores only when no active Theme is left over.
+        topics = [{"name": f"话题{theme}", "weight": 1 - index / 10, "theme": theme}
+                  for index, theme in enumerate(("food", "games", "music", "film"))]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        self.assertEqual(await self.api.search_keywords(), ["话题food", "话题games", "话题music", "话题film"])
+
+    async def test_the_explore_keyword_rotates_among_seeds_without_a_theme(self):
+        topics = [{"name": f"话题{theme}", "weight": 0.9, "theme": theme} for theme in ("tech", "music", "games")]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        explored = set()
+        for _ in range(4):
+            keywords = await self.api.search_keywords()
+            self.assertEqual(keywords[:3], ["话题tech", "话题music", "话题games"])
+            explored.add(keywords[3])
+            self.clock.advance(timedelta(hours=1))
+        self.assertEqual(explored, {"日本ACGN", "VTuber", "内容创作者", "编程"})
+
+    async def test_without_a_themeless_seed_search_explores_the_theme_she_watched_least_recently(self):
+        topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "VTuber", "weight": 0.9, "theme": "vtuber"},
+                  {"name": "日本ACGN", "weight": 0.8, "theme": "acgn"},
+                  {"name": "内容创作者", "weight": 0.5, "theme": "vlog"},
+                  {"name": "环境声音", "weight": 0.7, "theme": "music"}]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        self.assertEqual((await self.api.search_keywords())[-1], "内容创作者")
+        meta = {"bvid": "BV1xx411c7mF", "title": "片段", "uploader": "路人", "uploader_mid": 7, "duration": 60,
+                "tags": [], "source": "chat", "url": "https://www.bilibili.com/video/BV1xx411c7mF"}
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            for page, theme in enumerate(("music", "vlog"), 1):
+                chat.return_value = NS(completion_text=json.dumps({"reaction": "还行。", "like": False, "favorite": False,
+                    "follow": False, "main_theme": theme, "topics": []}))
+                await self.api.react("笔记", {**meta, "page": page}, unified_msg_origin="qq-main:FriendMessage:200")
+                self.clock.advance(timedelta(minutes=1))
+        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "环境声音"])
+
+    async def test_a_resting_theme_leaves_search_and_the_skim_interests_but_not_the_candidates(self):
+        verdict = {"reaction": "好香。", "like": True, "favorite": False, "follow": False, "main_theme": "food",
+                   "topics": [{"name": "烤肉", "weight": 0.9, "theme": "food"}], "creator_weight": 0.8}
+        meta = {"bvid": "BV1xx411c7mF", "title": "烤肉", "uploader": "大厨", "uploader_mid": 7, "duration": 60,
+                "tags": [], "source": "chat", "url": "https://www.bilibili.com/video/BV1xx411c7mF"}
+        self.app.role_interests.apply_reaction(self.context, {"topics": [
+            {"name": "环境声音", "weight": 0.8, "theme": "music"}]}, uploader=None, at=self.clock.now())
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            chat.return_value = NS(completion_text=json.dumps(verdict))
+            for page in range(1, 6):
+                await self.api.react("笔记", {**meta, "page": page}, unified_msg_origin="qq-main:FriendMessage:200")
+            keywords = await self.api.search_keywords()
+            chat.return_value = NS(completion_text=json.dumps({"pick": CANDIDATE["id"], "reason": "想听雨。"}))
+            self.assertEqual((await self.api.decide_skim([{**CANDIDATE, "uploader": "大厨"}]))["pick"], CANDIDATE["id"])
+        self.assertFalse({"烤肉", "大厨"} & set(keywords))
+        self.assertEqual(keywords[0], "环境声音")
+        sent = chat.await_args.kwargs
+        self.assertIn("美食", sent["system_prompt"])
+        interests = json.loads(sent["prompt"])["interests"]
+        self.assertIn("环境声音", interests)
+        self.assertIn("编程", interests)
+        self.assertNotIn("烤肉", interests)
+        self.assertNotIn("大厨", interests)
+        self.assertIn("大厨", sent["prompt"])
 
     async def test_persona_chooses_from_the_supplied_skim(self):
         second = {**CANDIDATE, "id": "BV1xx411c7mE", "title": "屋檐滴水", "source": "search",
