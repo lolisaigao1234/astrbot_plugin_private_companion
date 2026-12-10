@@ -42,6 +42,8 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             "edit_token": status["edit_token"], "operation_key": f"browse-life-{enabled}"})
 
     async def test_search_spreads_over_the_strongest_themes_and_explores_a_seed_never_a_creator(self):
+        # Before any Theme is known, each theme-less Seed is its own subject.
+        self.assertCountEqual(await self.api.search_keywords(), ["日本ACGN", "VTuber", "内容创作者", "编程"])
         topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "算法", "weight": 0.9, "theme": "tech"},
                   {"name": "VTuber", "weight": 0.9, "theme": "vtuber"}, {"name": "日本ACGN", "weight": 0.8, "theme": "acgn"},
                   {"name": "环境声音", "weight": 0.7, "theme": "music"}]

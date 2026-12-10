@@ -119,7 +119,8 @@ def _reaction_evidence(verdict, uploader):
     if isinstance(topics, list):
         for topic in topics[:6]:
             if isinstance(topic, dict):
-                add("topic", topic.get("name"), topic.get("weight"), theme_of(topic.get("theme")))
+                theme = topic.get("theme")
+                add("topic", topic.get("name"), topic.get("weight"), None if theme is None else theme_of(theme))
     add("creator", uploader, verdict.get("creator_weight"), main_theme(verdict))
     return signals
 
@@ -228,7 +229,8 @@ class RoleInterests:
             if creator is not None:
                 # A creator follows the Main Theme of her latest Watch of their work, even without new evidence.
                 name, theme = creator
-                mids = {item.uploader_mid for item in items.values() if item.kind == "creator" and item.name == name}
+                mids = {item.uploader_mid for item in items.values()
+                        if item.kind == "creator" and item.name == name and item.uploader_mid is not None}
                 mid = uploader_mid if uploader_mid is not None or len(mids) != 1 else mids.pop()
                 if (found := _key("creator", name, mid)) in items:
                     items[found] = replace(items[found], theme=theme)
@@ -261,18 +263,23 @@ class RoleInterests:
     def search_keywords(self, context, at):
         """One keyword from each of her up to three strongest Themes, then one explore keyword."""
         seeds = self._seeds(context)
-        strongest = {}
+        strongest, themeless = {}, []
         for item in self.list(context, at, resting=self.resting_themes(context)):
             if item.kind == "topic" and item.state != "fading":
-                strongest.setdefault(_theme(item, seeds), item)
-        # A theme-less Seed explores first; otherwise the Theme she Watched least recently does.
-        explore = strongest.pop(None, None)
-        main = list(strongest)[:SEARCH_THEMES]
-        if explore is None and (others := [theme for theme in strongest if theme not in main]):
+                if (theme := _theme(item, seeds)) is None:
+                    themeless.append(item)
+                else:
+                    strongest.setdefault(theme, item)
+        themes = list(strongest)[:SEARCH_THEMES]
+        # Each theme-less Seed is its own subject: they fill missing Themes, then explore first.
+        main = [strongest[theme] for theme in themes] + themeless[:SEARCH_THEMES - len(themes)]
+        themeless = themeless[SEARCH_THEMES - len(themes):]
+        explore = themeless[0] if themeless else None
+        if explore is None and (others := [theme for theme in strongest if theme not in themes]):
             recent = self.recent_main_themes(context)
             explore = strongest[max(others, key=lambda theme: (
                 recent.index(theme) if theme in recent else len(recent), strongest[theme].weight))]
-        return [strongest[theme].name for theme in main] + ([explore.name] if explore else [])
+        return [item.name for item in main] + ([explore.name] if explore else [])
 
     def apply_reaction(self, context, verdict, *, uploader, at, uploader_mid=None):
         name = " ".join(uploader.split()) if isinstance(uploader, str) else ""

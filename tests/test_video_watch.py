@@ -391,7 +391,7 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_a_watch_keeps_its_main_theme_and_interests_take_themes_from_the_fixed_list(self):
         self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "main_theme": "food", "creator_weight": 0.8,
-            "topics": [{"name": "烤肉", "weight": 0.9, "theme": "food"}, {"name": "编程", "weight": 0.5, "theme": "TECH"},
+            "topics": [{"name": "烤肉", "weight": 0.9, "theme": "美食"}, {"name": "编程", "weight": 0.5, "theme": "TECH"},
                        {"name": "杂谈", "weight": 0.5, "theme": "美食大全"}]}))
         await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         system_prompt = self.chat.await_args.kwargs["system_prompt"]

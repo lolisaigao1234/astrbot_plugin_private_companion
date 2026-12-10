@@ -7,9 +7,10 @@ THEMES = {
 }
 OTHER = "other"
 CHOICES = "、".join(f"{theme}（{label}）" for theme, label in THEMES.items())
+_LABELS = {label.casefold(): theme for theme, label in THEMES.items()}
 
 
 def theme_of(value):
-    """Read a model-supplied Theme; anything outside the fixed list counts as other."""
+    """Read a model-supplied Theme or its label; anything outside the fixed list counts as other."""
     theme = value.strip().casefold() if isinstance(value, str) else None
-    return theme if theme in THEMES else OTHER
+    return theme if theme in THEMES else _LABELS.get(theme, OTHER)
