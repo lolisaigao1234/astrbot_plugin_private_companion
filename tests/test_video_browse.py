@@ -41,14 +41,33 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.manager.configure(self.operator, {"changes": {"enabled": enabled},
             "edit_token": status["edit_token"], "operation_key": f"browse-life-{enabled}"})
 
-    async def test_search_offers_strongest_active_interests_and_one_trial(self):
-        topics = [{"name": "编程", "weight": 0.95}, {"name": "VTuber", "weight": 0.85},
-                  {"name": "日本ACGN", "weight": 0.75}, {"name": "环境声音", "weight": 0.8}]
-        self.app.role_interests.apply_reaction(self.context, {"topics": topics, "creator_weight": 0.7},
+    async def test_search_spreads_over_the_strongest_themes_and_explores_a_seed_never_a_creator(self):
+        topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "算法", "weight": 0.9, "theme": "tech"},
+                  {"name": "VTuber", "weight": 0.9, "theme": "vtuber"}, {"name": "日本ACGN", "weight": 0.8, "theme": "acgn"},
+                  {"name": "环境声音", "weight": 0.7, "theme": "music"}]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics, "creator_weight": 1.0},
                                                uploader="小溪", at=self.clock.now())
-        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "环境声音"])
+        # 内容创作者 is the only Seed still without a Theme, so it is the explore keyword.
+        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "内容创作者"])
         self.clock.advance(timedelta(days=30))
         self.assertEqual(await self.api.search_keywords(), [])
+
+    async def test_without_a_themeless_seed_search_explores_the_theme_she_watched_least_recently(self):
+        topics = [{"name": "编程", "weight": 1.0, "theme": "tech"}, {"name": "VTuber", "weight": 0.9, "theme": "vtuber"},
+                  {"name": "日本ACGN", "weight": 0.8, "theme": "acgn"},
+                  {"name": "内容创作者", "weight": 0.5, "theme": "vlog"},
+                  {"name": "环境声音", "weight": 0.7, "theme": "music"}]
+        self.app.role_interests.apply_reaction(self.context, {"topics": topics}, uploader=None, at=self.clock.now())
+        self.assertEqual((await self.api.search_keywords())[-1], "内容创作者")
+        meta = {"bvid": "BV1xx411c7mF", "title": "片段", "uploader": "路人", "uploader_mid": 7, "duration": 60,
+                "tags": [], "source": "chat", "url": "https://www.bilibili.com/video/BV1xx411c7mF"}
+        with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
+            for page, theme in enumerate(("music", "vlog"), 1):
+                chat.return_value = NS(completion_text=json.dumps({"reaction": "还行。", "like": False, "favorite": False,
+                    "follow": False, "main_theme": theme, "topics": []}))
+                await self.api.react("笔记", {**meta, "page": page}, unified_msg_origin="qq-main:FriendMessage:200")
+                self.clock.advance(timedelta(minutes=1))
+        self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "环境声音"])
 
     async def test_a_resting_theme_leaves_search_and_the_skim_interests_but_not_the_candidates(self):
         verdict = {"reaction": "好香。", "like": True, "favorite": False, "follow": False, "main_theme": "food",
@@ -65,7 +84,7 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             chat.return_value = NS(completion_text=json.dumps({"pick": CANDIDATE["id"], "reason": "想听雨。"}))
             self.assertEqual((await self.api.decide_skim([{**CANDIDATE, "uploader": "大厨"}]))["pick"], CANDIDATE["id"])
         self.assertFalse({"烤肉", "大厨"} & set(keywords))
-        self.assertEqual((len(keywords), keywords[-1]), (4, "环境声音"))
+        self.assertEqual(keywords[0], "环境声音")
         sent = chat.await_args.kwargs
         self.assertIn("美食", sent["system_prompt"])
         interests = json.loads(sent["prompt"])["interests"]

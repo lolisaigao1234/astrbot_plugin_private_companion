@@ -235,21 +235,7 @@ class ExternalActivityHost:
         except TaskError:
             return []
         app = session.application
-        store = app.role_interests
-        interests = store.list(routine.context, app.now(), resting=store.resting_themes(routine.context))
-        keywords = []
-        seen = set()
-        for state, limit in (("active", 3), ("trial", 1)):
-            count = 0
-            for item in interests:
-                key = item.name.casefold()
-                if item.state == state and key not in seen:
-                    keywords.append(item.name)
-                    seen.add(key)
-                    count += 1
-                    if count == limit:
-                        break
-        return keywords
+        return app.role_interests.search_keywords(routine.context, app.now())
 
     async def decide_skim(self, candidates):
         from .persona_workshop_api import _session_provider_id

@@ -27,6 +27,7 @@ EVIDENCE_STRENGTH = 0.3
 THEME_WINDOW = 20
 RESTING_SHARE = 0.3
 THEME_MINIMUM = 5
+SEARCH_THEMES = 3
 
 
 def _key(kind, name, uploader_mid=None):
@@ -158,11 +159,15 @@ def _evict(items, seeds, at):
     return items
 
 
-def _rests(item, seeds, resting):
-    """A Seed without a Theme never rests; other Interests from before Themes count as other."""
+def _theme(item, seeds):
+    """A Seed without a Theme has none; other Interests from before Themes count as other."""
     if item.theme is None and any(_is_seed(item, seed) for seed in seeds):
-        return False
-    return (item.theme or OTHER) in resting
+        return None
+    return item.theme or OTHER
+
+
+def _rests(item, seeds, resting):
+    return _theme(item, seeds) in resting
 
 
 def interest_block(snapshot, context):
@@ -252,6 +257,22 @@ class RoleInterests:
         if len(recent) < THEME_MINIMUM:
             return frozenset()
         return frozenset(theme for theme in recent if recent.count(theme) / len(recent) > RESTING_SHARE)
+
+    def search_keywords(self, context, at):
+        """One keyword from each of her up to three strongest Themes, then one explore keyword."""
+        seeds = self._seeds(context)
+        strongest = {}
+        for item in self.list(context, at, resting=self.resting_themes(context)):
+            if item.kind == "topic" and item.state != "fading":
+                strongest.setdefault(_theme(item, seeds), item)
+        # A theme-less Seed explores first; otherwise the Theme she Watched least recently does.
+        explore = strongest.pop(None, None)
+        main = list(strongest)[:SEARCH_THEMES]
+        if explore is None and (others := [theme for theme in strongest if theme not in main]):
+            recent = self.recent_main_themes(context)
+            explore = strongest[max(others, key=lambda theme: (
+                recent.index(theme) if theme in recent else len(recent), strongest[theme].weight))]
+        return [strongest[theme].name for theme in main] + ([explore.name] if explore else [])
 
     def apply_reaction(self, context, verdict, *, uploader, at, uploader_mid=None):
         name = " ".join(uploader.split()) if isinstance(uploader, str) else ""
