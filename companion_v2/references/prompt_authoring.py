@@ -1194,6 +1194,12 @@ def _garment_tags(suggested: Mapping[str, Any]) -> tuple[str, ...]:
     return ()
 
 
+def _manual_garment_name(suggested: Any) -> str | None:
+    if isinstance(suggested, Mapping) and suggested.get("selection_source") == "manual":
+        return suggested.get("name")
+    return None
+
+
 def _daily_outfit_material(material: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     """Keep ineligible clothing out of both the author request and its fallback."""
     day = material.get("date", "")
@@ -1218,7 +1224,7 @@ def _daily_outfit_material(material: Mapping[str, Any]) -> tuple[dict[str, Any],
         tags = _garment_tags(suggested)
         wardrobe["suggested_garment"] = {**suggested, "tags": tags}
         fields = (str(suggested.get("name") or ""), str(suggested.get("details") or ""), *tags)
-        if suggested.get("selection_source") == "manual" and suggested.get("name"):
+        if _manual_garment_name(suggested):
             result.pop("outfit_prompt", None)
             role.pop("clothing", None)
             wardrobe.pop("preferences", None)
@@ -1709,9 +1715,8 @@ async def author_daily_outfit_prompt(
             )
 
     # The Image fallback's plan slot names the chosen garment, never the displaced calendar plan.
-    suggested = compact_material["wardrobe"].get("suggested_garment")
-    if isinstance(suggested, Mapping) and suggested.get("selection_source") == "manual" and suggested.get("name"):
-        compact_material = {**compact_material, "outfit_prompt": suggested["name"]}
+    if selected := _manual_garment_name(compact_material["wardrobe"].get("suggested_garment")):
+        compact_material = {**compact_material, "outfit_prompt": selected}
     compact_prompt = fallback_instruction + "\n" + encode_prompt(compact_material)
     return AuthoredPrompt(
         prompt=compact_prompt,

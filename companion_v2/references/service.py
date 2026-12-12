@@ -35,6 +35,10 @@ WARDROBE_ACTION = "wardrobe.manage"
 OWNED_REFERENCE_PREFIX = "role-reference:"
 
 
+def _wardrobe_prompt_enabled(options):
+    return options["enabled"] and options["prompt_enabled"]
+
+
 def role_owner(context):
     return RoleOwnerRef(context.scope.installation_id, context.scope.bot_id,
                         context.role_binding.role.subject_id)
@@ -305,7 +309,7 @@ class ReferenceAssetService:
                 or self.wardrobe is None):
             return None
         wardrobe = self.wardrobe.read(context, now)
-        if not wardrobe["enabled"] or not wardrobe["prompt_enabled"]:
+        if not _wardrobe_prompt_enabled(wardrobe):
             return None
         local_date = outfit_local_date(self.daily_outfit, context, at, fallback_timezone=fallback_timezone)
         selected = self.assets.daily_outfit_item(self.owner(context), local_date)
@@ -329,7 +333,7 @@ class ReferenceAssetService:
             if error.code not in REVOCABLE_ABSENCE_CODES:
                 raise
             return None
-        return options if options["enabled"] and options["prompt_enabled"] else None
+        return options if _wardrobe_prompt_enabled(options) else None
 
     def wardrobe_material(self, context):
         """What the wardrobe may contribute to one turn, or nothing at all.
@@ -339,7 +343,7 @@ class ReferenceAssetService:
         the ceiling bounds the material, it does not truncate stored items.
         """
         options = self.wardrobe_options(context)
-        if not options["enabled"] or not options["prompt_enabled"]:
+        if not _wardrobe_prompt_enabled(options):
             return {"tendency": "", "items": ()}
         items = self.assets.list_items(self.owner(context), limit=options["prompt_max_items"])
         return {"tendency": options["tendency"], "items": items}
