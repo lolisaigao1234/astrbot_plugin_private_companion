@@ -151,8 +151,9 @@ class TelegramGroupVideoRoutingTests(TelegramHostFixture, unittest.IsolatedAsync
     async def test_selected_caption_never_authorizes_the_original_or_a_pending_video(self):
         clip = dict(file_id="current", file_unique_id="current")
         for number, fields in ((30, dict(video=dict(clip, width=64, height=48, duration=1))),
-                               (40, dict(document=dict(clip, file_name="clip.MKV")))):
-            with self.subTest(kind=next(iter(fields))):
+                               (40, dict(document=dict(clip, file_name="clip.MKV"))),
+                               (45, dict(document=dict(clip, file_name="upload", mime_type="video/mp4")))):
+            with self.subTest(number=number, kind=next(iter(fields))):
                 self.server.requests.clear()
                 await self.pending_video(number)
                 original = self.message(number + 1, caption="a selected excerpt", **fields)

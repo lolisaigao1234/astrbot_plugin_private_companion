@@ -145,8 +145,10 @@ def telegram_group_has_video(message, quotes):
         return type(part) is Video or type(part) is File and file_is_video(part)
 
     def native_video(post):
+        mime = getattr(post.document, "mime_type", None)
         return bool(post.video or post.video_note or post.animation
-                    or post.document and video_file_suffix(post.document.file_name or ""))
+                    or post.document and video_file_suffix(post.document.file_name or "")
+                    or isinstance(mime, str) and mime.lower().startswith("video/"))
 
     # The SDK omits media without a location. Albums can also include components
     # from later updates that are not in the first update's native message.
