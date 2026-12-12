@@ -248,6 +248,8 @@ _APPEARANCE_LEXICON: tuple[tuple[str, str], ...] = (
     ("高挑", "tall slender"),
 )
 
+_HOMEWEAR = (("家居服", "cozy loungewear"), ("居家服", "cozy loungewear"))
+
 _GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
     # Colors / tones
     ("米白", "cream white"),
@@ -325,8 +327,7 @@ _GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
     ("长裤", "long pants"),
     ("短裤", "shorts"),
     ("背带裤", "overalls"),
-    ("家居服", "cozy loungewear"),
-    ("居家服", "cozy loungewear"),
+    *_HOMEWEAR,
     ("睡衣", "pajamas"),
     ("运动服", "sportswear"),
     ("制服", "uniform"),
@@ -1309,16 +1310,17 @@ def build_deterministic_scene_tags(
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
-    # If already clean English tags, preserve directly.
+    # Validation can keep the English tags while dropping an explicit Chinese garment.
     existing = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=max_chars)
     if existing is not None:
         if include_character:
             appearance = extract_appearance_tags(persona, role_profile, max_tags=12)
-            if appearance:
-                existing_lower = existing.casefold()
-                extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
-                if extra:
-                    return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
+            existing_lower = existing.casefold()
+            extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
+            homewear = [] if _looks_like_raw_json_blob(cleaned) else _translate_lexicon(cleaned, _HOMEWEAR)
+            if extra or homewear:
+                return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing), *homewear],
+                                          max_chars=max_chars)
         return existing
 
     # Extract any valid English fragments + translate Chinese visual/scene/garment/appearance cues.

@@ -528,6 +528,15 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             tags = build_deterministic_scene_tags(scene, include_character=include_character)
             self.assertEqual(tags.split(", ").count("cozy loungewear"), expected, scene)
 
+    def test_mixed_scene_tags_keep_explicit_homewear_and_existing_english_tags(self):
+        for clothing in ("家居服", "居家服", "居家服, 家居服", "居家服, cozy loungewear"):
+            with self.subTest(clothing=clothing):
+                scene = "1girl, solo, selfie, " + clothing
+                tags = build_deterministic_scene_tags(scene, include_character=True)
+                self.assertEqual(tags.split(", "), ["1girl", "solo", "selfie", "cozy loungewear"])
+        self.assertEqual(build_deterministic_scene_tags("no humans, chair, indoors, 居家服"),
+                         "no humans, chair, indoors")
+
     async def test_scene_authoring_handles_qzone_life_and_proactive_for_nai_vs_natural(self):
         # 1. NAI backend + Chinese scenery prompt (include_character=False) -> pure English tags with no humans
         authored_scenery = await author_scene_image_prompt(
