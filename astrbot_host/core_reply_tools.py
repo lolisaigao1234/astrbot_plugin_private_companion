@@ -379,11 +379,11 @@ class _AutoImageDelivery:
         elif not callable(send):
             self.state = "failed"
         else:
-            from .core_reply_native_send import observe_native_tool_delivery
+            from .core_reply_native_send import native_send_result, observe_native_tool_delivery
             core["send_attempts"] += 1
             observe_native_tool_delivery(event, core, "started")
             try:
-                sent = await send(outbound)
+                sent = await native_send_result(event, outbound, send(outbound))
             except BaseException as error:
                 self.state = "unknown"
                 core["send_unknown"] += 1
@@ -1169,11 +1169,13 @@ class CoreReplyToolSession:
             prefs = effective_settings(self.application.runtime, self.context)
         except Exception:
             prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
-        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
-            return None
-        command = self.state.get("functional_command")
-        if getattr(command, "intent", None) == "manage_native":
-            return None
+        key = (self.turn_id, action, call_id)
+        # Review restrictions on an attempted delivery survive a mid-turn mode change.
+        if key not in self.state.get("_auto_image_deliveries", {}):
+            command = self.state.get("functional_command")
+            if (prefs.get("image_delivery_mode", "auto_send") != "auto_send"
+                    or getattr(command, "intent", None) == "manage_native"):
+                return None
 
         from astrbot.core.message.components import Image as _AstrImage
         from astrbot.core.message.message_event_result import MessageChain
@@ -1196,7 +1198,7 @@ class CoreReplyToolSession:
         # Claim the authorized invocation in one step before yielding to the platform.
         deliveries = self.state.setdefault("_auto_image_deliveries", {})
         claim = _AutoImageDelivery(approved, gate_outcome.notice)
-        delivery = deliveries.setdefault((self.turn_id, action, call_id), claim)
+        delivery = deliveries.setdefault(key, claim)
         if delivery is claim:
             await delivery.send(self.event, self.state, outbound)
         result.update(delivery.receipt(len(images)))

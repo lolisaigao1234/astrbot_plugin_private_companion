@@ -200,6 +200,18 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         self.assertEqual((core["send_attempts"], core["send_returns"], core["send_unknown"]), (1, 0, 1))
 
+    async def test_telegram_rejects_a_single_photo_without_an_unknown_send_or_retry(self):
+        from telegram.error import Forbidden
+        event, request, send = self.telegram_images(side_effect=Forbidden("synthetic-secret"))
+        call = (event, request, "image.generate", {"prompt": "红色"}, "refusal")
+        receipt = await self.call(*call)
+        self.assertEqual(await self.call(*call), receipt)
+        self.assertNotIn("synthetic-secret", receipt)
+        self.assertEqual(json.loads(receipt)["delivery_state"], "failed")
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
+        send.assert_awaited_once()
+
     async def test_auto_send_cancellation_propagates_and_guards_the_turn(self):
         stages = []
         event, request, send_photo = self.telegram_images(side_effect=[asyncio.CancelledError(), None],
@@ -280,6 +292,9 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         result = self.result(first, "red")
         self.assertEqual(len(first.content), 2)
         self.assertEqual(first.content, replay.content)
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
+        self.assertEqual(first.content, (await self.call(*call)).content)
         self.assertNotIn(hashlib.sha256(image_bytes("blue")).hexdigest(), first.content[0].text)
         self.assertEqual(len(result["artifact_ids"]), 1)
         self.assertEqual((result["delivery_state"], result["image_count"], result["blocked_image_count"],
@@ -328,6 +343,9 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_reports_unavailable_platform_as_failed(self):
         await self.exercise_native_image_delivery("failed")
 
+    async def test_real_sdk_loop_reports_a_telegram_refusal_as_failed(self):
+        await self.exercise_native_image_delivery("refused")
+
     async def exercise_native_image_delivery(self, outcome, *, vision=True, generated_color="red"):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
@@ -353,13 +371,20 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
         images = (image_bytes("red"),) if editing else ()
-        event, original = self.prepare("native-image-loop", images, event=PipelineEvent(), text=prompt)
+        if outcome == "refused":
+            from telegram.error import Forbidden
+            from tests.test_telegram_platform import TelegramPlatform, telegram_event
+            event = telegram_event(TelegramPlatform(), text=prompt)
+            failure = Forbidden("synthetic-secret")
+        else:
+            event = PipelineEvent()
+            failure = TimeoutError if outcome == "unknown" else None
+        event, original = self.prepare("native-image-loop", images, event=event, text=prompt)
         request = ProviderRequest(prompt=prompt, system_prompt=original.system_prompt,
             func_tool=ToolSet(tools=[*original.func_tool.tools, SendMessageToUserTool()]))
         inject_core_reply_send_tool(event, request)
         host = Context.__new__(Context)
-        platform = NS(meta=lambda: NS(id="qq-main"),
-                      send_by_session=AsyncMock(side_effect=TimeoutError if outcome == "unknown" else None))
+        platform = NS(meta=lambda: event.platform_meta, send_by_session=AsyncMock(side_effect=failure))
         host.platform_manager = NS(platform_insts=[] if outcome == "failed" else [platform])
         host.astrbot_config_mgr = NS(get_conf=lambda _: {})
         wrapper = ContextWrapper(context=AstrAgentContext(context=host, event=event))
@@ -426,15 +451,21 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             self.assert_no_reply_work(event)
             return
         platform.send_by_session.assert_awaited_once()
-        expected_text = ("给你看看。\n\n图片已生成，发送结果暂时无法确认。"
-                         if outcome == "unknown" else "给你看看。")
+        expected_text = "给你看看。" + {
+            "unknown": "\n\n图片已生成，发送结果暂时无法确认。",
+            "refused": "\n\n图片已生成，但平台发送失败。",
+        }.get(outcome, "")
         self.assertEqual(final_text, expected_text)
         target, message = platform.send_by_session.call_args.args
         self.assertEqual(str(target), event.unified_msg_origin)
         self.assertEqual(message.get_plain_text(), "")
         self.assertEqual([type(part) for part in message.chain], [Image])
         self.assertEqual(message.chain[0].path, str(cached[0].resolve()))
-        self.assert_no_reply_work(event)
+        if outcome == "refused":
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
+        else:
+            self.assert_no_reply_work(event)
 
     async def test_native_image_request_switch_is_consumed_before_provider_dispatch(self):
         event, request = self.prepare("native-images-off")

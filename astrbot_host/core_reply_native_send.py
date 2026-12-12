@@ -26,6 +26,20 @@ from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message
 
 
+async def native_send_result(event, message, sending):
+    """A refused Telegram photo is a known failure only for a single-image send."""
+    single_photo = (getattr(getattr(event, "platform_meta", None), "name", None) == "telegram"
+                    and len(message.chain) == 1 and isinstance(message.chain[0], Image))
+    try:
+        return await sending
+    except Exception as error:
+        if single_photo:
+            from companion_v2.adapters.astrbot.platform_sender import telegram_call_refusal
+            if telegram_call_refusal(error):
+                return False
+        raise
+
+
 class _CurrentReplyContext:
     def __init__(self, original, tool, arguments):
         self._original, self._tool, self._arguments = original, tool, arguments
@@ -126,7 +140,8 @@ class _CurrentReplyContext:
             from .core_reply_behavior import observe_core_behavior_delivery
             observe_core_behavior_delivery(tool._event, part, "started")
             try:
-                result = await send_context_message(self._original, session, wire)
+                result = await native_send_result(
+                    tool._event, wire, send_context_message(self._original, session, wire))
             except BaseException:
                 attempts[key] = "unknown"
                 state["send_unknown"] += 1
@@ -143,7 +158,7 @@ class _CurrentReplyContext:
                 observe_generated_image_send(image_delivery, part, "failed")
                 observe_core_behavior_delivery(tool._event, part, "failed")
                 tool.observe("finished")
-                raise TaskError("core_reply_platform_unavailable", "AstrBot did not find a platform for this session; nothing was sent")
+                raise TaskError("core_reply_platform_unavailable", "the platform did not accept this message")
             state["send_returns"] += 1
             returned += 1
             from astrbot.core.message.components import Record
