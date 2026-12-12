@@ -399,6 +399,25 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         with self.assertRaises(TaskError):
             app.references.read_asset(context, photo_id)
 
+    async def test_new_generic_photo_is_current_only_while_wardrobe_prompts_are_disabled(self):
+        from companion_v2.references import wardrobe
+
+        app, context, manager, (_, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.select_daily_outfit(self.core, context, coat, at=at)
+        owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
+        target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
+        owner.write(target, fields, changes={"wardrobe.prompt_enabled": False}, reset=(),
+                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        status = manager.daily_outfit_photo(self.core, context, at=at)
+        self.assertIn("photo", status)
+        self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], status["photo"]["image_id"])
+        owner.write(target, fields, changes={"wardrobe.prompt_enabled": True}, reset=(),
+                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+
     async def test_switch_after_identity_fetch_stops_the_outfit_before_paid_dispatch(self):
         app, context, manager, (jacket, coat) = await self.outfit_role()
         at = self.clock.now()

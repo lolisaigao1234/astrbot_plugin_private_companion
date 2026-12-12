@@ -275,7 +275,9 @@ class DailyOutfitPhotos:
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()
 
-    def _current_choice(self, owner, day):
+    def _current_choice(self, owner, day, wardrobe_options):
+        if wardrobe_options is None:
+            return None
         item = self.app.references.assets.daily_outfit_item(owner, day.isoformat())
         return _choice_key(owner, day, item)
 
@@ -315,10 +317,8 @@ class DailyOutfitPhotos:
                 or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
-        choice = self._current_choice(owner, day)
+        choice = self._current_choice(owner, day, self.app.references.wardrobe_prompt_options(context))
         if photo.get("wardrobe_choice") != choice:
-            return None
-        if choice is not None and self.app.references.wardrobe_prompt_options(context) is None:
             return None
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
         if image_id in hidden_album_ids(self.runtime, context):
@@ -524,9 +524,9 @@ class DailyOutfitPhotos:
 
         def check_outfit():
             today, _, _ = self._day(context, self.app.now())
-            enabled = references.wardrobe_prompt_options(context) is not None
-            current = self._current_choice(references.owner(context), today) if enabled else None
-            if today != day or current != choice or (material["wardrobe"] and not enabled):
+            options = references.wardrobe_prompt_options(context)
+            current = self._current_choice(references.owner(context), today, options)
+            if today != day or current != choice or (material["wardrobe"] and options is None):
                 raise TaskError("daily_outfit_superseded", "the outfit changed before image submission")
 
         # Check once after authoring and again at each actual backend submission.
@@ -581,7 +581,8 @@ class DailyOutfitPhotos:
             }
             if choice is not None:
                 photo["wardrobe_choice"] = choice
-            if choice != self._current_choice(references.owner(context), day):
+            current = self._current_choice(references.owner(context), day, references.wardrobe_prompt_options(context))
+            if choice != current:
                 # A late result goes directly to the album, leaving the current photo in place.
                 archived = photo
             else:
