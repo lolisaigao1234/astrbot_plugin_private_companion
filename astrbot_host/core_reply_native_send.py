@@ -190,6 +190,17 @@ def _remember_sent_text(event, message):
             event.set_extra(key, texts)
 
 
+def observe_native_tool_delivery(event, state, stage, result=None):
+    """Notify the turn and its optional group tracker about a direct platform send."""
+    state["_notify_delivery"](stage)
+    if stage != "finished":
+        try:
+            from .core_reply_tracking import observe_core_reply_tool_delivery
+            observe_core_reply_tool_delivery(event, stage, result=result)
+        except Exception:
+            pass
+
+
 class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
@@ -214,13 +225,7 @@ class CurrentReplySendTool(SendMessageToUserTool):
         assert_core_reply_connection(self._event)
 
     def observe(self, stage, result=None):
-        self._state["_notify_delivery"](stage)
-        if stage != "finished":
-            try:
-                from .core_reply_tracking import observe_core_reply_tool_delivery
-                observe_core_reply_tool_delivery(self._event, stage, result=result)
-            except Exception:
-                pass
+        observe_native_tool_delivery(self._event, self._state, stage, result)
 
     async def call(self, context, **kwargs):
         self.assert_current()

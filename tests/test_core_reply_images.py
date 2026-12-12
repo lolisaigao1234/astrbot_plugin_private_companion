@@ -83,7 +83,8 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.context = TaskContext(self.important, require(self.identity.resolve_role(SCOPE, observed_at=NOW)),
                                    AudienceRef(SCOPE, (self.important.subject,)))
 
-    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图", route=None):
+    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图", route=None,
+                on_delivery=None):
         event = event if event is not None else FakeEvent()
         parts = []
         for data in images:
@@ -98,7 +99,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         prepared = {"context": self.context, "event_id": event_id, "native_input": original}
         async def authorize(value):
             return self.app.tasks.check_context_access(value["context"], action="conversation.reply", observed_at=self.clock.now())
-        prepare_core_reply_event(event, prepared, authorize=authorize)
+        prepare_core_reply_event(event, prepared, authorize=authorize, on_delivery=on_delivery)
         request = NS(func_tool=None, system_prompt="原人格")
         inject_core_reply_tools(event, request, application=self.app)
         return event, request
@@ -131,7 +132,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         owner.write(target, fields, changes=changes, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
 
-    def telegram_images(self, *, side_effect=None):
+    def telegram_images(self, *, side_effect=None, on_delivery=None):
         from tests.test_telegram_platform import TelegramPlatform, telegram_event
         metrics = patch("astrbot.core.utils.metrics.Metric.upload", new=AsyncMock())
         metrics.start()
@@ -139,7 +140,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         platform = TelegramPlatform()
         platform.client.send_chat_action = AsyncMock()
         platform.client.send_photo = AsyncMock(side_effect=side_effect, return_value=None)
-        event, request = self.prepare(event=telegram_event(platform))
+        event, request = self.prepare(event=telegram_event(platform), on_delivery=on_delivery)
         return event, request, platform.client.send_photo
 
     async def test_auto_send_replays_one_telegram_delivery_per_image_call(self):
@@ -200,7 +201,9 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual((core["send_attempts"], core["send_returns"], core["send_unknown"]), (1, 0, 1))
 
     async def test_auto_send_cancellation_propagates_and_guards_the_turn(self):
-        event, request, send_photo = self.telegram_images(side_effect=[asyncio.CancelledError(), None])
+        stages = []
+        event, request, send_photo = self.telegram_images(side_effect=[asyncio.CancelledError(), None],
+                                                          on_delivery=stages.append)
         args = (event, request, "image.generate", {"prompt": "红色"})
         with self.assertRaises(asyncio.CancelledError):
             await self.call(*args, "cancelled")
@@ -208,9 +211,10 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(replay["delivery_state"], "unknown")
         other = json.loads(await self.call(*args, "other"))
         send_photo.assert_awaited_once()
+        self.assertEqual(stages, ["started", "unknown", "finished"])
         self.assertEqual((other["state"], other["delivery_state"]), ("succeeded", "not_sent"))
 
-    async def test_auto_send_refusal_never_offers_group_blocked_images(self):
+    def group_route(self):
         from companion_v2.foundation.refs import ScopeKind
         from companion_v2.identity_policy.group_audience import group_audience
         scope = replace(SCOPE, kind=ScopeKind.GROUP, native_scope_id="group", session_id="group")
@@ -220,6 +224,34 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             self.grant(self.important, scope, action)
         self.context = TaskContext(self.important, require(self.identity.resolve_role(scope, observed_at=NOW)),
                                    group_audience(scope, self.important.subject))
+        return route
+
+    async def test_auto_send_tracks_only_the_first_group_wire_attempt(self):
+        from astrbot_host.core_reply_tracking import prepare_core_reply_tracking, mark_core_reply_inflight
+        route = self.group_route()
+        admission = self.app.tools.group_participation.admission
+        stages = []
+
+        async def send(message):
+            stages.append("wire")
+            return {"message_id": "group-photo"}
+
+        event = FakeEvent()
+        event.send = send
+        event, request = self.prepare(event=event, route=route, on_delivery=stages.append)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepare_core_reply_tracking(event, core["prepared"], admission=admission, now=self.clock.now)
+        mark_core_reply_inflight(event)
+        call = (event, request, "image.generate", {"prompt": "阳光下的红苹果"}, "photo")
+        first = await self.call(*call)
+        self.assertEqual(await self.call(*call), first)
+        self.assertEqual(stages, ["started", "wire", "returned", "finished"])
+        saved = admission.recorded_core_reply(self.context, core["prepared"]["event_id"])
+        self.assertEqual((saved["send_attempts"], saved["send_returns"], saved["platform_ids"]),
+                         (1, 1, ["group-photo"]))
+
+    async def test_auto_send_refusal_never_offers_group_blocked_images(self):
+        route = self.group_route()
         self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
                               {OUTPUT_GROUP + ".inspect_generated_image": True})
 

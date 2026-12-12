@@ -370,7 +370,7 @@ class _AutoImageDelivery:
     review_notice: str
     state: str = "pending"
 
-    async def send(self, core, outbound):
+    async def send(self, event, core, outbound):
         send = core.get("_original_send")
         if not self.approved:
             self.state = "blocked"
@@ -379,18 +379,24 @@ class _AutoImageDelivery:
         elif not callable(send):
             self.state = "failed"
         else:
+            from .core_reply_native_send import observe_native_tool_delivery
             core["send_attempts"] += 1
+            observe_native_tool_delivery(event, core, "started")
             try:
                 sent = await send(outbound)
             except BaseException as error:
                 self.state = "unknown"
                 core["send_unknown"] += 1
+                observe_native_tool_delivery(event, core, "unknown")
                 # Preserve cancellation and process exits, never forward platform errors.
                 if not isinstance(error, Exception):
                     raise
             else:
                 self.state = "failed" if sent is False else "delivered"
                 core["send_failed" if sent is False else "send_returns"] += 1
+                observe_native_tool_delivery(event, core, "failed" if sent is False else "returned", sent)
+            finally:
+                observe_native_tool_delivery(event, core, "finished")
 
     def receipt(self, image_count):
         delivered = self.state == "delivered"
@@ -1190,7 +1196,7 @@ class CoreReplyToolSession:
         claim = _AutoImageDelivery(approved, gate_outcome.notice)
         delivery = deliveries.setdefault((self.turn_id, action, call_id), claim)
         if delivery is claim:
-            await delivery.send(self.state, outbound)
+            await delivery.send(self.event, self.state, outbound)
         result.update(delivery.receipt(len(images)))
 
         # A new review may restrict a replay, but never expose previously withheld images.
