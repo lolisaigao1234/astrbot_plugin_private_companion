@@ -17,6 +17,7 @@ from companion_v2.storage.runtime import StorageRuntime
 from .models import (MAX_ROLE_REFERENCE_BYTES, ContentDigest, ReferenceAsset,
                      ReferenceKind, ReferenceRole, ReferenceSource, ReferenceState,
                      WardrobeItem)
+from .outfit_season import allows_daily_garment
 from .usage import default_usage, validate_usage
 
 
@@ -48,6 +49,14 @@ def _item_from_row(row):
         source=ReferenceSource(row["source"]), state=ReferenceState(row["state"]),
         revision=row["revision"], created_at=_parse(row["created_at"]), updated_at=_parse(row["updated_at"]),
     )
+
+
+def _automatic_choice_key(owner, local_date):
+    return f"wardrobe.automatic.v1:{owner}:{local_date}"
+
+
+def _choice_digest(item, chosen_at):
+    return digest([item.item_id, item.revision, chosen_at])
 
 
 class ReferenceAssetRepository:
@@ -341,59 +350,80 @@ class ReferenceAssetRepository:
                  ReferenceState.WITHDRAWN.value))
             return changed.rowcount
 
-    def choose_daily_item(self, owner, local_date, *, rotation_days, candidates, created_at):
+    def daily_outfit_selection(self, owner, local_date) -> tuple[WardrobeItem | None, bool]:
+        """Read the effective garment and whether it came from rotation in one snapshot."""
+        row = self._runtime.read_one(
+            """SELECT w.*, d.created_at AS chosen_at, m.value AS automatic_choice
+               FROM wardrobe_daily_outfits d
+               JOIN wardrobe_items w ON w.owner_key=d.owner_key AND w.item_id=d.item_id
+               LEFT JOIN runtime_metadata m ON m.key=?
+               WHERE d.owner_key=? AND d.local_date=? AND w.state=? AND w.revision=d.item_revision""",
+            (_automatic_choice_key(owner, local_date), owner, local_date, ReferenceState.ACTIVE.value))
+        if row is None:
+            return None, False
+        item = _item_from_row(row)
+        # Older rows have no marker. Only a match for this exact selection is automatic.
+        automatic = row["automatic_choice"] == _choice_digest(item, row["chosen_at"])
+        if automatic and not allows_daily_garment(local_date, item):
+            return None, False
+        return item, automatic
+
+    @staticmethod
+    def _save_daily_item(connection, owner, local_date, item, created_at, *, automatic):
+        chosen_at = created_at.isoformat()
+        connection.execute(
+            """INSERT INTO wardrobe_daily_outfits(owner_key, local_date, item_id, item_revision, created_at)
+               VALUES (?,?,?,?,?) ON CONFLICT(owner_key, local_date) DO UPDATE SET
+               item_id=excluded.item_id, item_revision=excluded.item_revision, created_at=excluded.created_at""",
+            (owner, local_date, item.item_id, item.revision, chosen_at))
+        key = _automatic_choice_key(owner, local_date)
+        if automatic:
+            connection.execute("INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               (key, _choice_digest(item, chosen_at)))
+        else:
+            connection.execute("DELETE FROM runtime_metadata WHERE key=?", (key,))
+
+    def choose_daily_item(self, owner, local_date, *, rotation_days, created_at, candidates=None):
         """Persist one role-level choice per local day and avoid recent repeats."""
         from datetime import date, timedelta
 
         today = date.fromisoformat(local_date)
         start = (today - timedelta(days=max(0, rotation_days - 1))).isoformat()
-        by_id = {item.item_id: item for item in candidates}
-        if not by_id:
-            return None
+        requested = None if candidates is None else {(item.item_id, item.revision) for item in candidates}
         with self._runtime.transaction() as connection:
-            existing = connection.execute(
-                """SELECT w.*, d.item_revision AS chosen_revision FROM wardrobe_daily_outfits d
-                   JOIN wardrobe_items w ON w.owner_key=d.owner_key AND w.item_id=d.item_id
-                   WHERE d.owner_key=? AND d.local_date=?""", (owner, local_date)).fetchone()
-            if (existing is not None and existing["state"] == ReferenceState.ACTIVE.value
-                    and existing["revision"] == existing["chosen_revision"]):
-                return _item_from_row(existing)
+            existing, automatic = self.daily_outfit_selection(owner, local_date)
+            if existing is not None and not automatic:
+                return existing
+            # A caller's shortlist can predate a wardrobe edit. Check the current registrations.
+            candidates = [item for item in self.list_items(owner)
+                          if (requested is None or (item.item_id, item.revision) in requested)
+                          and allows_daily_garment(local_date, item)]
+            if existing in candidates:
+                return existing
+            if not candidates:
+                return None
             recent = connection.execute(
                 """SELECT item_id, MAX(local_date) AS last_date FROM wardrobe_daily_outfits
                    WHERE owner_key=? AND local_date>=? AND local_date<? GROUP BY item_id""",
                 (owner, start, local_date)).fetchall()
             last_used = {row["item_id"]: row["last_date"] for row in recent}
             available = [item for item in candidates if item.item_id not in last_used]
-            pool = available or list(candidates)
+            pool = available or candidates
             chosen = min(pool, key=lambda item: (last_used.get(item.item_id, ""),
                                                   digest([owner, local_date, item.item_id])))
-            connection.execute(
-                """INSERT INTO wardrobe_daily_outfits(owner_key, local_date, item_id, item_revision, created_at)
-                   VALUES (?,?,?,?,?) ON CONFLICT(owner_key, local_date) DO UPDATE SET
-                   item_id=excluded.item_id, item_revision=excluded.item_revision, created_at=excluded.created_at""",
-                (owner, local_date, chosen.item_id, chosen.revision, created_at.isoformat()))
+            self._save_daily_item(connection, owner, local_date, chosen, created_at, automatic=True)
             return chosen
 
     def daily_outfit_item(self, owner, local_date):
         """Read the committed outfit choice without opening a write transaction."""
-        row = self._runtime.read_one(
-            """SELECT w.*, d.item_revision AS chosen_revision FROM wardrobe_daily_outfits d
-               JOIN wardrobe_items w ON w.owner_key=d.owner_key AND w.item_id=d.item_id
-               WHERE d.owner_key=? AND d.local_date=?""", (owner, local_date))
-        if (row is None or row["state"] != ReferenceState.ACTIVE.value
-                or row["revision"] != row["chosen_revision"]):
-            return None
-        return _item_from_row(row)
+        return self.daily_outfit_selection(owner, local_date)[0]
 
     def select_daily_item(self, owner, local_date, item_id, *, created_at):
         """Persist an explicit role-level choice for one local calendar day."""
-        item = self.get_item(owner, item_id)
-        if item is None or item.state is not ReferenceState.ACTIVE:
-            raise TaskError("wardrobe_item_missing", "the selected wardrobe item is unavailable")
         with self._runtime.transaction() as connection:
-            connection.execute(
-                """INSERT INTO wardrobe_daily_outfits(owner_key, local_date, item_id, item_revision, created_at)
-                   VALUES (?,?,?,?,?) ON CONFLICT(owner_key, local_date) DO UPDATE SET
-                   item_id=excluded.item_id, item_revision=excluded.item_revision, created_at=excluded.created_at""",
-                (owner, local_date, item.item_id, item.revision, created_at.isoformat()))
+            item = self.get_item(owner, item_id)
+            if item is None or item.state is not ReferenceState.ACTIVE:
+                raise TaskError("wardrobe_item_missing", "the selected wardrobe item is unavailable")
+            self._save_daily_item(connection, owner, local_date, item, created_at, automatic=False)
         return item

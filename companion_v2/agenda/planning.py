@@ -21,6 +21,7 @@ from companion_v2.model_gateway.service import (
     BackgroundValidationError,
     MAX_BACKGROUND_VALIDATION_RETRIES,
 )
+from companion_v2.references.outfit_season import allows_daily_outfit
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
@@ -636,7 +637,9 @@ class CalendarPlanning:
             ORDER BY json_extract(value, '$.planned_at') DESC, key = ? DESC LIMIT 1""",
             (*keys, day, stamp(at), keys[0]),
         )
-        return {"local_date": day, "prompt": rows[0]["prompt"]} if rows else None
+        if not rows or not allows_daily_outfit(day, rows[0]["prompt"]):
+            return None
+        return {"local_date": day, "prompt": rows[0]["prompt"]}
 
     def status(self, context):
         settings = self.app.role_state.settings(context)[0]

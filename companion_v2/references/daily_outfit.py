@@ -29,6 +29,7 @@ from companion_v2.storage.generated_album import album_filename, hidden_album_id
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
 from .models import MAX_ASSET_BYTES, ReferenceRole
+from .outfit_season import has_halloween_marker
 from .prompt_authoring import author_daily_outfit_prompt
 from .prompts import selected_outfit_text
 
@@ -242,7 +243,7 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
     }
 
 PROMPT = """Create one image of this character wearing a newly designed outfit for today.
-Treat the material below as background. Use the character's persona and visual reference for identity, and prefer the explicit character profile when it supplies a detail. Preserve recognizable facial features, hair, build and visual style. Use the clothing preferences and any suggested garment as inspiration.
+Treat the material below as background. Use the character's persona and visual reference for identity, and prefer the explicit character profile when it supplies a detail. Preserve recognizable facial features, hair, build and visual style. If suggested_garment has selection_source "manual", preserve that outfit over profile clothing and preferences. Otherwise use clothing preferences and any suggested garment as inspiration.
 Read the day's agenda as an itinerary. Dress for its main occasion and any meaningful transitions between activities. Let the observed weather guide layers, fabrics, footwear and accessories where relevant. When outfit_prompt is supplied, preserve its clothing colors, fabrics, layers and accessories as today's plan. Use an adaptable outfit or a simple setting when the agenda or weather is missing.
 Show one cohesive outfit on the character in a natural three-quarter or full-length portrait with a visible face. Use a setting compatible with the plans. Keep the image free of text, labels, logos and collage panels."""
 PROFILE_FIELDS = ("name", "species", "gender", "age", "occupation", "appearance_points",
@@ -470,19 +471,26 @@ class DailyOutfitPhotos:
                 except Exception as error:
                     logger.debug("Daily outfit weather unavailable: %s", type(error).__name__)
         wardrobe = {}
-        selected = None
+        selected, automatic = None, False
         references = self.app.references
         wardrobe_options = references.wardrobe_prompt_options(context)
         if wardrobe_options is not None:
             wardrobe = {"preferences": wardrobe_options["tendency"][:500]}
-            selected = references.assets.daily_outfit_item(references.owner(context), day.isoformat())
+            selected, automatic = references.assets.daily_outfit_selection(references.owner(context), day.isoformat())
             if selected:
-                wardrobe["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
+                details = selected.description[:400]
+                tags = selected.tags
+                # Keep the explicit theme even when it falls beyond the photo's description budget.
+                if has_halloween_marker(selected.description) and not has_halloween_marker(details, *tags):
+                    tags = (*tags, "halloween")
+                wardrobe["suggested_garment"] = {"name": selected.name, "details": details, "tags": tags}
+                if not automatic:
+                    wardrobe["suggested_garment"]["selection_source"] = "manual"
         material = {"date": day.isoformat(), "character": role, "agenda": agenda,
                     "weather": weather, "wardrobe": wardrobe}
-        if selected is not None:
+        if selected is not None and automatic:
             material["outfit_prompt"] = selected_outfit_text(selected)
-        else:
+        elif selected is None:
             outfit = self.app.calendar_planning.today_outfit(context, at)
             if outfit and outfit["local_date"] == day.isoformat():
                 material["outfit_prompt"] = outfit["prompt"]

@@ -426,6 +426,46 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(base64.b64decode(original["data_url"].split(",")[1]), image_bytes("blue"))
         self.assertEqual(len(self.image_backend.calls), 2)
 
+    async def test_only_a_selected_halloween_garment_permits_the_authors_off_season_costume(self):
+        from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
+        from companion_v2.model_gateway.routing import configuration_fields
+        from companion_v2.references import wardrobe
+
+        self.profiles += (image_prompt_authoring_profile("primary", max_output_tokens=512),)
+        self.registry = FieldRegistry(version="outfit-season", fields=configuration_fields(self.profiles))
+        app, context, manager, (_, coat) = await self.outfit_role()
+        app.daily_outfit.next_check = NOW + timedelta(days=1)
+        at = self.clock.now()
+        owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
+        target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
+        owner.write(target, fields, changes={"wardrobe.tendency": "白色针织衫"}, reset=(),
+                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        cape = manager.register_wardrobe_item(self.core, context, at=at, operation_key="costume-cape-item",
+                                              name="橙色披风", tags=["萬聖節"])
+        prompts = []
+        costume = "A full-length portrait of the character in a Halloween costume with an orange cape."
+
+        async def author(envelope):
+            prompts.append(json.loads(envelope.original.context.materials[0].payload)["material"])
+            return answered(json.dumps({"prompt": costume}))
+
+        self.model_behavior = author
+        for item in (cape["item_id"], coat):
+            manager.select_daily_outfit(self.core, context, item, at=at)
+            manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="regenerate-" + item)
+            await self.until(lambda: not app.daily_outfit.workers)
+        (first, _), (second, _) = self.image_backend.calls
+        self.assertEqual(first.prompt, costume)
+        self.assertNotIn("Halloween", second.prompt)
+        self.assertIn("蓝色风衣", second.prompt)
+        self.assertEqual(len(prompts), 2)
+        for material in prompts:
+            self.assertNotIn("outfit_prompt", material)
+            self.assertNotIn("白色针织衫", str(material))
+        self.assertIn("萬聖節", str(prompts[0]["wardrobe"]["suggested_garment"]))
+        self.assertIsNone(app.daily_outfit.prepare_request(context, at=at))
+
     async def test_switch_during_prompt_authoring_stops_the_obsolete_image_before_dispatch(self):
         from companion_v2.configuration.registry import FieldRegistry
         from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile

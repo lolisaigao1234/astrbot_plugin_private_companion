@@ -24,6 +24,7 @@ from companion_v2.storage.runtime import StorageRuntime
 from .daily_outfit import DAILY_OUTFIT_IMAGE_PREFIX, load_daily_outfit_record, outfit_local_date
 from .models import (ContentDigest, ReferenceAsset, ReferenceKind, ReferenceRole,
                      ReferenceSource, ReferenceState, WardrobeItem)
+from .outfit_season import allows_daily_garment
 from .prompts import selected_outfit_text
 from .repositories import ReferenceAssetRepository
 
@@ -277,7 +278,8 @@ class ReferenceAssetService:
         options = self.daily_outfit_options(context)
         if not options["enabled"]:
             return ()
-        return self.list_items(context)
+        day = outfit_local_date(self.daily_outfit, context, self.tasks.now(), fallback_timezone="Asia/Shanghai")
+        return tuple(item for item in self.list_items(context) if allows_daily_garment(day, item))
 
     def prepare_daily_outfit(self, context, *, local_date):
         """Persist the role's daily outfit choice before a read-only prompt snapshot."""
@@ -291,9 +293,8 @@ class ReferenceAssetService:
         wardrobe = self.wardrobe.read(context, now)
         if not wardrobe["enabled"]:
             return None
-        candidates = self.assets.list_items(self.owner(context))
         return self.assets.choose_daily_item(self.owner(context), local_date,
-            rotation_days=options["rotation_days"], candidates=candidates, created_at=now)
+            rotation_days=options["rotation_days"], created_at=now)
 
     # --- wardrobe prompt material -------------------------------------------------
 
