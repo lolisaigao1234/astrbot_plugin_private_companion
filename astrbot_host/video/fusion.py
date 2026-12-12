@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import time
@@ -44,6 +44,19 @@ class VideoAnalysisOutcome:
     mime_type: str = "video/mp4"
     compressed: bool = False
     truncated: bool = False
+    duration_s: float | None = None
+    original_duration_s: float | None = None
+
+    @property
+    def coverage_note(self) -> str:
+        """Describe the prepared input consistently to the vision and chat models."""
+        if self.truncated:
+            length = f"约 {self.duration_s:g} 秒" if self.duration_s is not None else "时长未知"
+            source = f"原视频约 {self.original_duration_s:g} 秒，" if self.original_duration_s is not None else ""
+            return f"{source}仅处理开头片段（{length}），后段未提供，请勿推测其内容。"
+        if self.compressed and (self.duration_s is None or self.original_duration_s is None):
+            return "无法确认转码视频是否覆盖原视频全程，请勿推测未提供的内容。"
+        return ""
 
 
 class VideoFusionService:
@@ -177,15 +190,17 @@ class VideoFusionService:
                 prepared_bytes=raw_bytes,
             )
 
+        outcome = VideoAnalysisOutcome(
+            status="failed",
+            prepared_bytes=prepared.content,
+            mime_type=prepared.mime_type,
+            compressed=prepared.compressed,
+            truncated=prepared.truncated,
+            duration_s=prepared.duration_s,
+            original_duration_s=prepared.original_duration_s,
+        )
         if not routes:
-            return VideoAnalysisOutcome(
-                status="failed",
-                error_reason="未找到可用的视频理解模型或视觉中转路由。",
-                prepared_bytes=prepared.content,
-                mime_type=prepared.mime_type,
-                compressed=prepared.compressed,
-                truncated=prepared.truncated,
-            )
+            return replace(outcome, error_reason="未找到可用的视频理解模型或视觉中转路由。")
 
         budget = (
             float(deadline_seconds)
@@ -208,19 +223,13 @@ class VideoFusionService:
                         {**settings, "video_understanding_wait_seconds": remaining},
                         mime_type=prepared.mime_type,
                         question=question,
+                        coverage_note=outcome.coverage_note,
                         vision_cache=self.vision_cache,
                         vision_flights=self.vision_flights,
                     ),
                     timeout=remaining,
                 )
-                return VideoAnalysisOutcome(
-                    status="summary",
-                    text=text,
-                    prepared_bytes=prepared.content,
-                    mime_type=prepared.mime_type,
-                    compressed=prepared.compressed,
-                    truncated=prepared.truncated,
-                )
+                return replace(outcome, status="summary", text=text)
             except asyncio.TimeoutError:
                 provider_label = str(getattr(provider, "provider_config", {}).get("id") or model or "route")
                 errors.append(f"{provider_label}: 视频理解超时（{format_seconds(remaining)}）")
@@ -231,11 +240,4 @@ class VideoFusionService:
                 provider_label = str(getattr(provider, "provider_config", {}).get("id") or model or "route")
                 errors.append(f"{provider_label}: {sanitize_video_error(error)}")
 
-        return VideoAnalysisOutcome(
-            status="failed",
-            error_reason="；".join(errors)[:320] or "视频理解路由全部调用失败。",
-            prepared_bytes=prepared.content,
-            mime_type=prepared.mime_type,
-            compressed=prepared.compressed,
-            truncated=prepared.truncated,
-        )
+        return replace(outcome, error_reason="；".join(errors)[:320] or "视频理解路由全部调用失败。")
