@@ -362,6 +362,58 @@ class _OfferedTool:
     owner: str
 
 
+@dataclass
+class _AutoImageDelivery:
+    """Keep only the review decision and platform outcome on the admitted turn."""
+
+    approved: tuple[int, ...]
+    review_notice: str
+    state: str = "pending"
+
+    async def send(self, core, outbound):
+        send = core.get("_original_send")
+        if not self.approved:
+            self.state = "blocked"
+        elif core.get("send_unknown"):
+            self.state = "not_sent"
+        elif not callable(send):
+            self.state = "failed"
+        else:
+            core["send_attempts"] += 1
+            try:
+                sent = await send(outbound)
+            except BaseException as error:
+                self.state = "unknown"
+                core["send_unknown"] += 1
+                # Preserve cancellation and process exits, never forward platform errors.
+                if not isinstance(error, Exception):
+                    raise
+            else:
+                self.state = "failed" if sent is False else "delivered"
+                core["send_failed" if sent is False else "send_returns"] += 1
+
+    def receipt(self, image_count):
+        delivered = self.state == "delivered"
+        count = len(self.approved) if delivered else 0
+        summary = {
+            "delivered": (f"图片生成并已自动投递给当前会话（共 {count} 张）。"
+                          "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"),
+            "blocked": (f"图片已生成，但未通过群聊安全审核（{self.review_notice}），已拦截群聊发送。"
+                        "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"),
+            "pending": "图片已生成，正在自动投递。请勿重复生成或发送。",
+            "unknown": "图片已生成，自动投递结果尚未确认。请勿重复生成或发送。",
+            "failed": "图片已生成，但平台未接受自动投递。请勿重复生成或发送。",
+            "not_sent": "图片已生成，本轮先前的投递结果尚未确认，本次未发送。请勿重试。",
+        }
+        receipt = {"delivery_mode": "auto_send", "delivery_state": self.state, "delivered": delivered,
+                   "delivered_image_count": count, "status_summary": summary[self.state]}
+        if len(self.approved) < image_count:
+            receipt.update(blocked_image_count=image_count - len(self.approved), image_review_reason=self.review_notice)
+        if self.state == "blocked":
+            receipt["blocked_by_image_review"] = True
+        return receipt
+
+
 class CoreReplyFunctionTool(FunctionTool):
     def __init__(self, session, offered):
         from .core_reply_image_prompt import core_image_tool_contract
@@ -854,12 +906,15 @@ class CoreReplyToolSession:
             result[str(account_id)] = tuple(value for value in values if value)
         return result
 
-    def assert_current(self):
+    def _assert_current_event(self):
         if (self.event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self.state
                 or self.state.get("prepared") is not self.prepared):
             raise TaskError("core_tool_context_changed", "the original admitted tool context changed")
         from .core_reply import assert_core_reply_connection
         assert_core_reply_connection(self.event)
+
+    def assert_current(self):
+        self._assert_current_event()
         self.application.require_running()
 
     async def authorize(self, wrapper):
@@ -968,17 +1023,21 @@ class CoreReplyToolSession:
                 if provider is not None:
                     external.admit(provider.descriptor, self.context, self.application.tasks.now())
                 if action in ("image.edit", "image.mask_edit"):
-                    # An explicit empty inbound selection means this edit only
-                    # uses saved reference_ids. Capturing every current/quoted
-                    # image first can fail on an unrelated local quoted file
-                    # (host_image_location_invalid) before the reference edit
-                    # ever starts.
+                    # The adapter treats an empty artifact_id as absent, but
+                    # even an empty reference list conflicts with an artifact.
+                    artifact_id = arguments.get("artifact_id", "")
+                    only_saved_artifact = (
+                        action == "image.edit"
+                        and isinstance(artifact_id, str) and bool(artifact_id.strip())
+                        and {"reference_ids", "reference_indices", "reference_roles"}.isdisjoint(arguments)
+                    )
                     only_saved_references = (
                         action == "image.edit"
+                        and artifact_id == ""
                         and arguments.get("reference_indices") == []
                         and bool(arguments.get("reference_ids"))
                     )
-                    if not only_saved_references:
+                    if not (only_saved_artifact or only_saved_references):
                         from .core_reply_media import prepare_native_input_images
                         await prepare_native_input_images(self, wrapper)
                 if action in ("reality.camera.observe", "content.work.create", "content.work.save_candidate"):
@@ -1107,81 +1166,44 @@ class CoreReplyToolSession:
         command = self.state.get("functional_command")
         if getattr(command, "intent", None) == "manage_native":
             return None
-        send_fn = self.state.get("_original_send") or getattr(self.event, "send", None)
-        if not callable(send_fn):
-            return None
 
         from astrbot.core.message.components import Image as _AstrImage
         from astrbot.core.message.message_event_result import MessageChain
-        from .core_reply import assert_core_reply_connection
         from .core_reply_image_review_gate import enforce_group_image_review_gate
 
-        image_pairs = []
-        chain_parts = []
-        for img in images:
-            b64 = native_image_data(img)
-            comp = _AstrImage.fromBase64(b64)
-            image_pairs.append((comp, img, b64))
-            chain_parts.append(comp)
-        chain = MessageChain(chain=chain_parts)
-
+        data = [native_image_data(image) for image in images]
+        parts = [_AstrImage.fromBase64(item) for item in data]
         gate_outcome = await enforce_group_image_review_gate(
-            self.event,
-            chain,
-            source="auto_send",
+            self.event, MessageChain(chain=parts), source="auto_send",
         )
-        if gate_outcome.blocked_count > 0 and gate_outcome.message is None:
-            result["delivered"] = False
-            result["delivery_mode"] = "auto_send"
-            result["blocked_by_image_review"] = True
-            result["image_review_reason"] = gate_outcome.notice
-            result["status_summary"] = (
-                f"图片已生成，但未通过群聊安全审核（{gate_outcome.notice}），已拦截群聊发送。"
-                "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"
-            )
-            return encode(result)
-
         outbound = gate_outcome.message
-        authorize_delivery = self.state.get("_authorize_delivery")
-        if callable(authorize_delivery):
-            await authorize_delivery()
-        assert_core_reply_connection(self.event)
-
-        if "send_attempts" in self.state:
-            self.state["send_attempts"] += 1
-        try:
-            send_result = await send_fn(outbound)
-        except BaseException:
-            if "send_unknown" in self.state:
-                self.state["send_unknown"] += 1
-            raise
-        if send_result is False:
-            if "send_failed" in self.state:
-                self.state["send_failed"] += 1
-            return None
-        if "send_returns" in self.state:
-            self.state["send_returns"] += 1
-
         allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
-        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
-        result["delivered"] = True
-        result["delivery_mode"] = "auto_send"
-        result["delivered_image_count"] = delivered_count
-        if gate_outcome.blocked_count > 0:
-            result["blocked_image_count"] = gate_outcome.blocked_count
-            result["image_review_reason"] = gate_outcome.notice
-        result["status_summary"] = (
-            f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
-            "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
-        )
-        if prefs.get("inspect_generated_image", False):
-            allowed_contents = [
-                ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
-                for comp, img, b64 in image_pairs
-                if id(comp) in allowed_ids
-            ]
-            if allowed_contents:
-                return CallToolResult(content=[TextContent(type="text", text=encode(result)), *allowed_contents])
+        approved = tuple(i for i, comp in enumerate(parts) if id(comp) in allowed_ids)
+        authorize_delivery = self.state.get("_authorize_delivery")
+        if not callable(authorize_delivery):
+            raise TaskError("host_core_reply_authorize_failed", "automatic image delivery requires authorization")
+        await authorize_delivery()
+        self._assert_current_event()
+
+        # Claim the authorized invocation in one step before yielding to the platform.
+        deliveries = self.state.setdefault("_auto_image_deliveries", {})
+        claim = _AutoImageDelivery(approved, gate_outcome.notice)
+        delivery = deliveries.setdefault((self.turn_id, action, call_id), claim)
+        if delivery is claim:
+            await delivery.send(self.state, outbound)
+        result.update(delivery.receipt(len(images)))
+
+        # A new review may restrict a replay, but never expose previously withheld images.
+        visible = [i for i in delivery.approved if i in approved]
+        if len(visible) < len(images):
+            # The native payload also embeds the complete, unfiltered artifact manifest.
+            result.pop("payload", None)
+            artifacts = result.pop("artifact_ids", ())
+            if len(artifacts) == len(images):
+                result["artifact_ids"] = [artifacts[i] for i in visible]
+        if visible and prefs.get("inspect_generated_image", False):
+            return CallToolResult(content=[TextContent(type="text", text=encode(result)),
+                *(ImageContent(type="image", data=data[i], mimeType=images[i].descriptor.mime_type) for i in visible)])
         return encode(result)
 
     def _phone_task(self, action, arguments):
