@@ -1,5 +1,6 @@
 """Native core tools use the real optional Image owner and original attachments."""
 
+import asyncio
 import base64
 from dataclasses import replace
 import hashlib
@@ -10,7 +11,7 @@ import re
 import sqlite3
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tests import test_astrbot_staging_host as _host_import
 from astrbot.core.agent.message import Message, ToolCall
@@ -18,7 +19,7 @@ from astrbot.core.message.components import Image
 from mcp.types import CallToolResult
 from PIL import Image as PILImage
 
-from astrbot_host.core_reply import prepare_core_reply_event
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, adopt_core_reply_event, prepare_core_reply_event
 from astrbot_host.core_reply_tools import close_core_reply_tools, inject_core_reply_tools, native_tool_name
 from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.capabilities.models import CapabilityAuthorizationState
@@ -82,7 +83,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.context = TaskContext(self.important, require(self.identity.resolve_role(SCOPE, observed_at=NOW)),
                                    AudienceRef(SCOPE, (self.important.subject,)))
 
-    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图"):
+    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图", route=None):
         event = event if event is not None else FakeEvent()
         parts = []
         for data in images:
@@ -92,7 +93,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         else:
             event.message_obj.message = parts
         original = NativeConversationInput(event_id, self.context.actor.principal,
-            ConversationRoute(SCOPE, user=self.context.actor.subject), self.context.audience,
+            route or ConversationRoute(SCOPE, user=self.context.actor.subject), self.context.audience,
             text, self.clock.now(), self.context.role_binding.role, "原人格")
         prepared = {"context": self.context, "event_id": event_id, "native_input": original}
         async def authorize(value):
@@ -129,6 +130,131 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                               self.context.role_binding.role, bot_id=SCOPE.bot_id)
         owner.write(target, fields, changes=changes, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
+
+    def telegram_images(self, *, side_effect=None):
+        from tests.test_telegram_platform import TelegramPlatform, telegram_event
+        metrics = patch("astrbot.core.utils.metrics.Metric.upload", new=AsyncMock())
+        metrics.start()
+        self.addCleanup(metrics.stop)
+        platform = TelegramPlatform()
+        platform.client.send_chat_action = AsyncMock()
+        platform.client.send_photo = AsyncMock(side_effect=side_effect, return_value=None)
+        event, request = self.prepare(event=telegram_event(platform))
+        return event, request, platform.client.send_photo
+
+    async def test_auto_send_replays_one_telegram_delivery_per_image_call(self):
+        event, request, send_photo = self.telegram_images()
+        args = {"prompt": "红色"}
+        first = await self.call(event, request, "image.generate", args, "same-call")
+        replay = await self.call(event, request, "image.generate", args, "same-call")
+        self.assertEqual(len(self.image_backend.calls), 1)
+        send_photo.assert_awaited_once()
+        self.assertEqual(json.loads(replay), json.loads(first))
+        self.assertTrue(json.loads(first)["delivered"])
+        await self.call(event, request, "image.generate", args, "another-call")
+        self.assertEqual(send_photo.await_count, 2)
+
+    async def test_auto_send_replay_while_telegram_is_pending_does_not_resend(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        event, request, send_photo = self.telegram_images(side_effect=send)
+        call = (event, request, "image.generate", {"prompt": "阳光下的红苹果"}, "pending")
+        first = asyncio.create_task(self.call(*call))
+        try:
+            await asyncio.wait_for(entered.wait(), self.wait_seconds)
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            self.assertTrue(adopt_core_reply_event(event, owner=object(), prepared=dict(core["prepared"]),
+                                                   authorize=core["authorize"], application=self.app))
+            inject_core_reply_tools(event, request, application=self.app)
+            pending = json.loads(await asyncio.wait_for(self.call(*call), self.wait_seconds))
+            send_photo.assert_awaited_once()
+            self.assertEqual((pending.get("delivery_state"), pending.get("delivered")), ("pending", False), pending)
+        finally:
+            release.set()
+            delivered = json.loads(await first)
+        self.assertTrue(delivered["delivered"])
+        self.assertEqual(json.loads(await self.call(*call)), delivered)
+        send_photo.assert_awaited_once()
+
+    async def test_auto_send_timeout_keeps_generation_and_preview_without_replay(self):
+        from telegram.error import TimedOut
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".inspect_generated_image": True})
+        event, request, send_photo = self.telegram_images(side_effect=[TimedOut("synthetic-secret"), None])
+        call = (event, request, "image.generate", {"prompt": "红色"}, "timeout")
+        first = await self.call(*call)
+        replay = await self.call(*call)
+        result = self.result(first, "red")
+        self.assertEqual(replay.content, first.content)
+        self.assertNotIn("synthetic-secret", first.content[0].text)
+        self.assertTrue(result["receipt_ref"])
+        self.assertEqual((result["delivery_state"], result["delivered"], result["delivered_image_count"]),
+                         ("unknown", False, 0))
+        send_photo.assert_awaited_once()
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertEqual((core["send_attempts"], core["send_returns"], core["send_unknown"]), (1, 0, 1))
+
+    async def test_auto_send_cancellation_propagates_and_guards_the_turn(self):
+        event, request, send_photo = self.telegram_images(side_effect=[asyncio.CancelledError(), None])
+        args = (event, request, "image.generate", {"prompt": "红色"})
+        with self.assertRaises(asyncio.CancelledError):
+            await self.call(*args, "cancelled")
+        replay = json.loads(await self.call(*args, "cancelled"))
+        self.assertEqual(replay["delivery_state"], "unknown")
+        other = json.loads(await self.call(*args, "other"))
+        send_photo.assert_awaited_once()
+        self.assertEqual((other["state"], other["delivery_state"]), ("succeeded", "not_sent"))
+
+    async def test_auto_send_refusal_never_offers_group_blocked_images(self):
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.identity_policy.group_audience import group_audience
+        scope = replace(SCOPE, kind=ScopeKind.GROUP, native_scope_id="group", session_id="group")
+        route = ConversationRoute(scope, group_id=scope.native_scope_id)
+        self.personas.register_route(route, observed_at=NOW)
+        for action in ("text", "conversation.reply"):
+            self.grant(self.important, scope, action)
+        self.context = TaskContext(self.important, require(self.identity.resolve_role(scope, observed_at=NOW)),
+                                   group_audience(scope, self.important.subject))
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".inspect_generated_image": True})
+
+        async def generate(invocation, references, before_dispatch):
+            await before_dispatch()
+            return self.image_backend.result_type(images=(image_bytes("blue"), image_bytes("red")))
+
+        self.image_backend.execute = generate
+        event = FakeEvent()
+        event.send = send = AsyncMock(return_value=False)
+        event, request = self.prepare(event=event, route=route)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["_group_image_review_settings"] = {"enable_group_nsfw_private_fallback": True,
+                                                "group_nsfw_image_review_max_images": 2}
+        core["_group_image_review_classifier"] = AsyncMock(side_effect=[
+            {"label": "disallowed", "confidence": 0.99}, {"label": "safe", "confidence": 0.99}])
+        call = (event, request, "image.generate", {"prompt": "合成图片"}, "group-images")
+        first = await self.call(*call)
+        core["_group_image_review_settings"]["group_nsfw_image_review_max_images"] = 1
+        restricted = json.loads(await self.call(*call))
+        self.assertEqual(restricted["artifact_ids"], [])
+        self.assertNotIn("payload", restricted)
+        # A replay must not expand the set originally allowed for this attempt.
+        core["_group_image_review_settings"] = {"enable_group_nsfw_private_fallback": False}
+        replay = await self.call(*call)
+        result = self.result(first, "red")
+        self.assertEqual(len(first.content), 2)
+        self.assertEqual(first.content, replay.content)
+        self.assertNotIn(hashlib.sha256(image_bytes("blue")).hexdigest(), first.content[0].text)
+        self.assertEqual(len(result["artifact_ids"]), 1)
+        self.assertEqual((result["delivery_state"], result["image_count"], result["blocked_image_count"],
+                          result["delivered_image_count"]), ("failed", 2, 1, 0))
+        send.assert_awaited_once()
+        self.assertEqual(len(send.await_args.args[0].chain), 1)
+        self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
 
     async def test_native_daily_quota_counts_attempts_and_replays_without_a_second_charge(self):
         gate = self.app.messages.image_quota
