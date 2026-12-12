@@ -1352,7 +1352,7 @@ def build_deterministic_scene_tags(
         subject = _infer_subject_tag(role, appearance_tags)
         tags.extend((subject, "solo"))
         tags.extend(appearance_tags[:12])
-        tags.extend(garment_tags[:6])
+        tags.extend(_dedupe_tags([*homewear, *garment_tags])[:6])
     else:
         still_life_hint = any(k in cleaned for k in ("静物", "木桌", "书桌", "热茶", "热牛奶", "咖啡", "打开的书", "摊开的书"))
         tags.append("no humans")

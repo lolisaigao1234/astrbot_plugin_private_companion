@@ -523,6 +523,8 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             ("换上家居服后自拍", True, 1),
             ("换上居家服后自拍", True, 1),
             ("穿着家居服自拍，居家服袖口有花纹", True, 1),
+            ("居家服自拍，米白针织开衫、奶白衬衫和深蓝长裤", True, 1),
+            ("家居服自拍，米白针织开衫、奶白衬衫和深蓝长裤", True, 1),
             ("居家自拍", True, 0),
             ("椅子上放着居家服", False, 0),
         ):
