@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from datetime import datetime
 from hashlib import sha256
 import inspect
 from io import BytesIO
@@ -1179,7 +1180,7 @@ class ReferenceMaterialManagement:
             owner, asset_id, updated_at=at, expected_revision=expected_revision))}
 
     def register_wardrobe_item(self, operator, context, *, at, operation_key, name,
-                               description="", tags=(), asset_id=None):
+                               description="", tags=(), asset_id=None, unique_name=False):
         owner = self._admit(operator, context, at)
         _reference_options, wardrobe_options = self._settings(context)
         if not wardrobe_options["enabled"]:
@@ -1203,6 +1204,8 @@ class ReferenceMaterialManagement:
                 raise TaskError("wardrobe_operation_conflict", "this wardrobe operation key already names another item")
             return {"item_id": existing.item_id, "name": existing.name, "asset_id": existing.asset_id,
                     "state": existing.state.value, "revision": existing.revision}
+        if unique_name and any(other.name == name for other in self.repository.list_items(owner)):
+            raise TaskError("wardrobe_item_exists", "this wardrobe already contains that name")
         stored = self.repository.put_item(owner, item, created_at=at)
         return {"item_id": stored.item_id, "name": stored.name, "asset_id": stored.asset_id,
                 "state": stored.state.value, "revision": stored.revision}
@@ -1213,7 +1216,7 @@ class ReferenceMaterialManagement:
             raise TaskError("wardrobe_item_missing", "select one wardrobe item")
         return {"withdrawn": bool(self.repository.withdraw_item(owner, item_id, updated_at=at))}
 
-    def select_daily_outfit(self, operator, context, item_id, *, at):
+    def select_daily_outfit(self, operator, context, item_id=None, *, at, name=None, requested_at=None):
         owner = self._admit(operator, context, at)
         reference_options, wardrobe_options = self._settings(context)
         if not reference_options["enabled"]:
@@ -1222,9 +1225,21 @@ class ReferenceMaterialManagement:
             raise TaskError("daily_outfit_disabled", "turn on daily outfit selection for this role")
         if not wardrobe_options["enabled"]:
             raise TaskError("wardrobe_disabled", "turn on the wardrobe before choosing a daily outfit")
+        if name is not None:
+            matches = [item.item_id for item in self.repository.list_items(owner) if item.name == name]
+            if item_id is not None or len(matches) > 1:
+                raise TaskError("wardrobe_item_ambiguous", "choose a unique wardrobe item")
+            item_id = matches[0] if matches else None
         if type(item_id) is not str or not item_id:
             raise TaskError("wardrobe_item_missing", "select one active wardrobe item")
         local_date = self._local_date(self.application, context, at)
+        if requested_at is not None and requested_at < at:
+            if self._local_date(self.application, context, requested_at) != local_date:
+                raise TaskError("wardrobe_choice_expired", "the command was sent on a previous local day")
+            previous = self.runtime.read_one(
+                "SELECT created_at FROM wardrobe_daily_outfits WHERE owner_key=? AND local_date=?", (owner, local_date))
+            if previous and datetime.fromisoformat(previous["created_at"]) > requested_at:
+                raise TaskError("wardrobe_choice_stale", "a newer outfit has already been chosen")
         selected = self.repository.select_daily_item(owner, local_date, item_id, created_at=at)
         return {"local_date": local_date, "item_id": selected.item_id, "name": selected.name,
                 "asset_id": selected.asset_id, "revision": selected.revision}

@@ -83,6 +83,7 @@ _ALIASES = {
         "刷新状态": "manage_life", "重生状态": "manage_life", "重置细化": "manage_life",
         "当前细化": "manage_life", "查看当前细化": "manage_life",
         "参考图": "manage_image", "参考图库": "manage_image", "人设参考图": "manage_image",
+        "衣柜新增": "wardrobe_add", "今天换上": "wardrobe_select",
         "自拍参考图": "manage_image", "衣柜": "manage_image", "衣橱": "manage_image",
         "wardrobe": "manage_image", "角色衣柜": "manage_image", "服装库": "manage_image",
         "今日穿搭": "manage_image", "穿搭": "manage_image", "生成穿搭": "manage_image",
@@ -156,6 +157,7 @@ _HELP = (
     "日记、梦境、画像；生成日程、刷新日程、重新生成日程；"
     "陪伴画图 <描述>、陪伴合照 <修改要求>；重要日期用 陪伴 日期列表、日期添加 <名称> <日期>、日期删除 <名称>；"
     "日期列表也会列出每日反思自动记下的互动纪念日；探索笔记用 陪伴 探索笔记 查看。\n"
+    "安装核心管理员可在本人已绑定的私聊中单独发送纯文字「陪伴 衣柜新增 <名称>」或「陪伴 今天换上 <名称>」。\n"
     "语种：陪伴 切换语种 中文/日语/英语（只改当前私聊窗口）；群聊用 陪伴群 切换语种 日语。\n"
     "群聊：陪伴群 状态、话题、黑话 <词>、片段 <线索>、LLM状态；关闭LLM / 开启LLM 需安装管理员；"
     "生图权限用 陪伴群 开启生图 / 关闭生图，需安装管理员。\n"
