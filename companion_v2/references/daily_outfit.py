@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, time, timedelta
 import hashlib
+import inspect
 from io import BytesIO
 import json
 import logging
@@ -519,16 +520,31 @@ class DailyOutfitPhotos:
             "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
             authored.mode, authored.backend, authored.strategy, len(prompt),
         )
-        # Prompt authoring can await a model. Do not spend an Image call on a superseded choice.
-        with self.runtime.read_snapshot():
-            references = self.app.references
+        references = self.app.references
+
+        def check_outfit():
             today, _, _ = self._day(context, self.app.now())
-            current = self._current_choice(references.owner(context), today)
-            if current is not None and references.wardrobe_prompt_options(context) is None:
-                current = None
-            if current != choice:
-                raise TaskError("daily_outfit_superseded", "the wardrobe choice changed during prompt authoring")
-        result = await self.port.generate_outfit_image(run, prompt, identity)
+            enabled = references.wardrobe_prompt_options(context) is not None
+            current = self._current_choice(references.owner(context), today) if enabled else None
+            if today != day or current != choice or (material["wardrobe"] and not enabled):
+                raise TaskError("daily_outfit_superseded", "the outfit changed before image submission")
+
+        # Check once after authoring and again at each actual backend submission.
+        with self.runtime.read_snapshot():
+            check_outfit()
+        started = False
+
+        def on_dispatch():
+            nonlocal started
+            with self.runtime.transaction():
+                check_outfit()
+                if not started:
+                    run.begin_effect()
+            started = True
+
+        generate = self.port.generate_outfit_image
+        kwargs = {"on_dispatch": on_dispatch} if "on_dispatch" in inspect.signature(generate).parameters else {}
+        result = await generate(run, prompt, identity, **kwargs)
         if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
             # The backend generated an image. Retain its receipt and the previous
             # photo while recording why this generation could not be displayed.

@@ -399,6 +399,27 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         with self.assertRaises(TaskError):
             app.references.read_asset(context, photo_id)
 
+    async def test_switch_after_identity_fetch_stops_the_outfit_before_paid_dispatch(self):
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.register_uploaded_reference(self.core, context, at=at, payload=image_bytes("purple"),
+            mime_type="image/png", label="角色身份", roles=["identity"], operation_key="outfit-identity-photo")
+        manager.select_daily_outfit(self.core, context, jacket, at=at)
+        execute, prepared = self.image_backend.execute, []
+
+        async def switch_before_dispatch(invocation, references, before_dispatch):
+            task = app.tasks.read(context, invocation.envelope["parent_task_id"]).unwrap()
+            prepared.append((task.effect, [ref.role for ref in references]))
+            manager.select_daily_outfit(self.core, context, coat, at=at)
+            return await execute(invocation, references, before_dispatch)
+
+        self.image_backend.execute = switch_before_dispatch
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertEqual(prepared, [("none", ["identity"])])
+        self.assertFalse(self.image_backend.calls)
+        self.assertEqual(app.daily_outfit.status(context, at=at)["state"], "failed")
+
     async def test_late_outfit_image_goes_to_album_without_replacing_the_current_choice(self):
         app, context, manager, (jacket, coat) = await self.outfit_role()
         at = self.clock.now()

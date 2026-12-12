@@ -354,7 +354,8 @@ class NativeImageProvider:
         # this task is running changes the next task only; it must never extend
         # or shorten the deadline this task already started with.
         budget_seconds = self.task_timeout_seconds()
-        await checked(before_dispatch)
+        before_read = getattr(before_dispatch, "read", before_dispatch)
+        await checked(before_read)
         scope = scope_key(value["context"])
         try:
             tickets = self._host_references(host_references)
@@ -384,7 +385,7 @@ class NativeImageProvider:
                     or original_operation["generation"] != metadata["provider_generation"]):
                 raise NativeImageError("image_artifact_generation_mismatch", unconfirmed=False)
             original = await self.owner.read_artifact(scope, artifact_id, origin_key=value["origin_key"],
-                                                     provider_generation=original_operation["generation"], authorize=before_dispatch)
+                                                     provider_generation=original_operation["generation"], authorize=before_read)
             refs = (ReferenceImage(artifact_id, original.data, metadata["operation_id"], metadata["sha256"]),)
         elif operation in {"edit", "mask_edit"}:
             if operation == "edit":
@@ -475,7 +476,7 @@ class NativeImageProvider:
         operation = await self.owner.execute(invocation, references=refs, reference_offers=reference_offers,
                                              resolve_references=resolver, before_dispatch=before_dispatch)
         if operation["state"] == "pending":
-            operation = await wait_for_output(self.owner, operation, authorize=before_dispatch,
+            operation = await wait_for_output(self.owner, operation, authorize=before_read,
                                               deadline=deadline_timestamp(value["deadline_at"]),
                                               budget_seconds=budget_seconds,
                                               interval_seconds=self.poll_interval_seconds,

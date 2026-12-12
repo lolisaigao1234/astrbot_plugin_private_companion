@@ -51,6 +51,7 @@ class NativeImageOwner:
             return operation
         task = asyncio.current_task()
         self._tasks.add(task)
+        before_read = getattr(before_dispatch, "read", before_dispatch)
 
         async def dispatch():
             self._live()
@@ -60,7 +61,7 @@ class NativeImageOwner:
 
         async def read_guard():
             self._live()
-            await checked(before_dispatch)
+            await checked(before_read)
             self._live()
             self.store.get(invocation.scope_key, operation["id"])
 
@@ -71,7 +72,7 @@ class NativeImageOwner:
             if reference_offers:
                 if not callable(resolve_references):
                     raise NativeImageError("native_reference_reader_unavailable")
-                await checked(before_dispatch)
+                await checked(before_read)
                 resolved = resolve_references(reference_offers)
                 if inspect.isawaitable(resolved):
                     resolved = await resolved
