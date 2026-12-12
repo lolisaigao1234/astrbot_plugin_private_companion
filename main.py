@@ -127,6 +127,7 @@ from .astrbot_host.group_command import receive_group_llm_command
 from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
+from .astrbot_host.wardrobe_command import receive_wardrobe_command
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -1462,11 +1463,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
         if channel == "private" and not forwarded:
-            phone_command = await receive_phone_command(self.staging, event, target=target)
-            if phone_command is not None:
+            for receive in (receive_phone_command, receive_wardrobe_command):
+                command = await receive(self.staging, event, target=target)
+                if command is None:
+                    continue
                 suppress_default_reply(event)
-                if phone_command.failure is not None:
-                    self._record_no_reply(event, phone_command.failure.code, origin_key=origin_key,
+                if command.failure is not None:
+                    self._record_no_reply(event, command.failure.code, origin_key=origin_key,
                                           channel=channel, event_ref=event_ref, stage="command")
                 return
             # 全部重置必须在建批次之前执行并直发回执：窗口重置会取消在途批次。
@@ -2043,8 +2046,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
-            return
+        if not event_has_video(event, include_quoted=include_quoted):
+            if prepared.get("explicit_group_video") or not peek(key_from_context(context)):
+                return
         native = getattr(self.staging, "context", None)
         if native is None:
             return
@@ -2474,8 +2478,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if scope is None or getattr(getattr(scope, "kind", None), "value", None) != "group":
             return
+        # Consume this speaker's pending clip even when Telegram refused the explicit video.
         locators = take(key_from_context(context))
-        if not locators:
+        if not locators or state.get("explicit_group_video"):
             return
         from .astrbot_host.core_reply_perception import extract_video_question, video_request_state
         if video_request_state(request) in ("native_summary", "sampled_frames", "native_and_sampled", "external_summary"):
