@@ -426,6 +426,29 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(base64.b64decode(original["data_url"].split(",")[1]), image_bytes("blue"))
         self.assertEqual(len(self.image_backend.calls), 2)
 
+    async def test_switch_during_prompt_authoring_stops_the_obsolete_image_before_dispatch(self):
+        from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
+        from companion_v2.model_gateway.routing import configuration_fields
+
+        self.profiles += (image_prompt_authoring_profile("primary", max_output_tokens=512),)
+        self.registry = FieldRegistry(version="outfit-authoring", fields=configuration_fields(self.profiles))
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.select_daily_outfit(self.core, context, coat, at=at)
+
+        async def author(_envelope):
+            manager.select_daily_outfit(self.core, context, jacket, at=at)
+            return answered('{"prompt":"A portrait in a long blue trench coat, standing in a quiet garden."}')
+
+        self.model_behavior = author
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertEqual(manager.inventory(self.core, context, at=at)["daily_outfit"]["item_id"], jacket)
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(self.image_backend.calls)
+        self.assertIsNone(app.daily_outfit.prepare_request(context, at=at))
+
     async def test_oversized_outfit_keeps_native_receipt_and_shows_local_failure(self):
         from companion_v2.references.configuration import configuration_fields as reference_fields
 

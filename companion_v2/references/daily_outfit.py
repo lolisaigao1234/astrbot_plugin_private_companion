@@ -273,6 +273,10 @@ class DailyOutfitPhotos:
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()
 
+    def _current_choice(self, owner, day):
+        item = self.app.references.assets.daily_outfit_item(owner, day.isoformat())
+        return _choice_key(owner, day, item)
+
     def _read(self, key):
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?", (key,))
         return json.loads(row["value"]) if row else {}
@@ -309,10 +313,10 @@ class DailyOutfitPhotos:
                 or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
-        selected = self.app.references.assets.daily_outfit_item(owner, day.isoformat())
-        if photo.get("wardrobe_choice") != _choice_key(owner, day, selected):
+        choice = self._current_choice(owner, day)
+        if photo.get("wardrobe_choice") != choice:
             return None
-        if selected is not None and self.app.references.wardrobe_prompt_options(context) is None:
+        if choice is not None and self.app.references.wardrobe_prompt_options(context) is None:
             return None
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
         if image_id in hidden_album_ids(self.runtime, context):
@@ -507,6 +511,15 @@ class DailyOutfitPhotos:
             "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
             authored.mode, authored.backend, authored.strategy, len(prompt),
         )
+        # Prompt authoring can await a model. Do not spend an Image call on a superseded choice.
+        with self.runtime.read_snapshot():
+            references = self.app.references
+            today, _, _ = self._day(context, self.app.now())
+            current = self._current_choice(references.owner(context), today)
+            if current is not None and references.wardrobe_prompt_options(context) is None:
+                current = None
+            if current != choice:
+                raise TaskError("daily_outfit_superseded", "the wardrobe choice changed during prompt authoring")
         result = await self.port.generate_outfit_image(run, prompt, identity)
         if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
             # The backend generated an image. Retain its receipt and the previous
@@ -534,7 +547,6 @@ class DailyOutfitPhotos:
             run.validate()
             run.record_operation(result.operation_id)
             photo = {
-                "wardrobe_choice": choice,
                 "marker": marker.decode("ascii"), "content_hash": image.descriptor.content_hash,
                 "created_at": stamp(self.app.now()), "weather": material["weather"],
                 "activities": [item["activity"] for item in material["agenda"]],
@@ -543,9 +555,9 @@ class DailyOutfitPhotos:
                 "size_bytes": image.descriptor.byte_count,
                 "generation_prompt": generation_prompt or {"positive": prompt, "negative": ""},
             }
-            owner = self.app.references.owner(context)
-            selected = self.app.references.assets.daily_outfit_item(owner, day.isoformat())
-            if choice != _choice_key(owner, day, selected):
+            if choice is not None:
+                photo["wardrobe_choice"] = choice
+            if choice != self._current_choice(references.owner(context), day):
                 # A late result goes directly to the album, leaving the current photo in place.
                 archived = photo
             else:
