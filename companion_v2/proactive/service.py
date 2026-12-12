@@ -648,12 +648,15 @@ class ProactiveContacts:
         except Exception:
             return None
         items = []
-        for variants in candidates.variants[:3]:
+        for variants in candidates.variants:
             if not variants:
                 continue
             try:
                 data = json.loads(variants[0].payload)
             except Exception:
+                continue
+            # Watches already have a dedicated, expiring activity event.
+            if data.get("kind") == "video_watch":
                 continue
             entry = {"kind": data.get("kind"), "basis": data.get("basis")}
             for key in ("state", "description", "local_date", "summary", "afterglow"):

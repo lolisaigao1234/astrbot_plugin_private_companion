@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, SourceRef, VersionRef
+from companion_v2.proactive.configuration import PURPOSES
 from companion_v2.proactive.events import ActivityContactEvents, PAGE_SIZE, mark_answered_in_chat
 from companion_v2.proactive.models import ThoughtKind
 from companion_v2.relationships.models import (
@@ -88,6 +89,16 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         self.app.contact_schedule.advance()
         await asyncio.sleep(0.035)
 
+    async def automatic_chat_intent(self, seconds=60):
+        self.advance(self.app, seconds)
+        await self.automatic_delivery(self.app)
+        call, = self.contact_calls()
+        materials = call.original.context.materials
+        self.assertNotIn("proactive.activity", {m.owner for m in materials})
+        intent = json.loads(next(m.payload for m in materials if m.purpose == "contact_intent"))
+        self.assertEqual(intent["purpose"], PURPOSES["chat"])
+        return intent
+
     async def wait_for_schedule_reason(self, reason):
         expected_at = stamp(self.clock.now())
 
@@ -127,6 +138,27 @@ class ActivityContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(evidence["activity_title"], "看完了《雨声采样》第 2 P")
         self.assertEqual(evidence["subjective_reflection"], "我更喜欢最后几秒的雨声。")
         self.assertEqual(json.loads(self.contacts(self.app)[0]["record_json"])["purpose"], "life")
+
+    async def test_chat_omits_recent_life_for_answered_and_expired_watches(self):
+        self.grant(self.important, SCOPE, "role.life.read")
+        await self.setup_contacts(event_max_age_seconds=60, proactive_share_probability=0,
+                                  **{"chat.enabled": True, "life.enabled": False})
+        self.complete_watch("expired", title="三天前的视频")
+        self.clock.advance(timedelta(days=3))
+        self.complete_watch("answered", answered_in_chat=True)
+        self.assertNotIn("recent_life", await self.automatic_chat_intent(seconds=1))
+
+    async def test_chat_backfills_two_recent_activities_in_order_after_three_watches(self):
+        self.grant(self.important, SCOPE, "role.life.read")
+        await self.setup_contacts(**{"chat.enabled": True, "life.enabled": False})
+        for minutes, description in enumerate(("浇花", "散步", "画画"), 1):
+            self.app.role_life.add_activity(RoleActivity(
+                f"activity-{minutes}", self.origin.role_binding.role.subject_id, self.origin.scope,
+                self.clock.now() - timedelta(minutes=minutes), State.COMPLETED, description=description))
+        for index in range(3):
+            self.complete_watch(f"watch-{index}")
+        intent = await self.automatic_chat_intent()
+        self.assertEqual([item["description"] for item in intent.get("recent_life", [])], ["浇花", "散步"])
 
     async def test_a_watch_from_the_chat_is_not_shared_again(self):
         await self.setup_contacts()

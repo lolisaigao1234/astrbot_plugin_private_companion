@@ -115,8 +115,10 @@ def select_native_video_routes(application, native_context, context, event, now)
     return tuple(routes)
 
 
-def _build_video_prompt(settings, *, question: str = "") -> str:
+def _build_video_prompt(settings, *, question: str = "", coverage_note: str = "") -> str:
     prompt = PROMPT
+    if coverage_note:
+        prompt += "\n" + coverage_note
     custom = str(settings.get("video_understanding_prompt") or "").strip()
     hint = str(settings.get("video_self_recognition_hint") or "").strip()
     if custom:
@@ -148,6 +150,7 @@ async def summarize_original_video(
     *,
     mime_type: str = "video/mp4",
     question: str = "",
+    coverage_note: str = "",
     vision_cache: VisionCache | None = None,
     vision_flights: VisionFlights | None = None,
 ):
@@ -160,7 +163,7 @@ async def summarize_original_video(
     max_tokens = int(settings.get("video_understanding_max_tokens", 1024))
     if mime_type == "video/mp4":
         await asyncio.to_thread(inspect_container, content)
-    prompt = _build_video_prompt(settings, question=question)
+    prompt = _build_video_prompt(settings, question=question, coverage_note=coverage_note)
     route_info = extract_relay_route_info(provider, model)
     effective_model = route_info.model or str(model or "")
     cache_key = None

@@ -2285,12 +2285,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         capture_core_reply_tool_names(event, req)
 
     @staticmethod
-    def _append_core_reply_video_frames(parts, videos, *, start_number=1):
+    def _append_core_reply_video_frames(parts, videos, *, start_number=1, coverage_note=""):
         from astrbot.core.agent.message import ImageURLPart, TextPart
 
         for number, video in enumerate(videos, start_number):
             parts.append(TextPart(text=(
-                f"本轮视频 {number} 已按时间顺序抽取 {len(video.frames)} 帧画面。请根据这些画面回应；"
+                f"本轮视频 {number} 已按时间顺序抽取 {len(video.frames)} 帧画面。{coverage_note}请根据这些画面回应。"
                 "抽帧不等于看完整段视频，音轨未读取，不猜测帧间动作或声音。"
             )).mark_as_temp())
             for frame, descriptor in zip(video.frames, video.descriptor.frames):
@@ -2364,15 +2364,16 @@ class PrivateCompanionV2StagingPlugin(Star):
             )
             if outcome.status == "summary":
                 staged.append(TextPart(text=(
-                    f"<companion_video_native_summary>视频 {number} 的原视频理解转述"
-                    "（模型直接读取整段视频，转述可能有误差；据此回应，不自行补造细节）：\n"
+                    f"<companion_video_native_summary>视频 {number} 的视觉服务转述。{outcome.coverage_note}"
+                    "转述可能有误，请仅据转述回应，不补造细节。\n"
                     f"{outcome.text}\n</companion_video_native_summary>"
                 )).mark_as_temp())
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
                     neutralize_video_placeholder(
                         placeholder_obj.part,
-                        f"[视频内容已由陪伴理解服务完成转述（文件名 {label}），请直接参考下方转述，无需再次读取原文件。]",
+                        f"[视频内容已由陪伴视觉服务转述（文件名 {label}）。{outcome.coverage_note}"
+                        "请参考下方转述，无需再次读取原文件。]",
                     )
                 native_count += 1
                 continue
@@ -2405,7 +2406,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 # Defer appending frame parts and neutralizing placeholders until
                 # after turn frame/byte budget enforcement so evicted frames never
                 # leave misleading "已提取关键帧" placeholders or orphan captions.
-                pending_frame_videos.append((number, decoded_video, placeholder_obj))
+                pending_frame_videos.append((number, decoded_video, placeholder_obj, outcome.coverage_note))
                 continue
 
             reason = outcome.error_reason or "视频无法读取或抽帧。"
@@ -2430,17 +2431,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                     f"[视频 {label} 暂无法读取（{error_reason}），请如实告知对方。]",
                 )
 
-        total_frame_count = sum(len(video.frames) for _num, video, _ph in pending_frame_videos)
+        total_frame_count = sum(len(video.frames) for _num, video, _ph, _note in pending_frame_videos)
         total_frame_bytes = fallback_source_bytes + sum(
             len(frame.content)
-            for _num, video, _ph in pending_frame_videos
+            for _num, video, _ph, _note in pending_frame_videos
             for frame in video.frames
         )
         attached_frame_count = 0
         if pending_frame_videos and (
                 total_frame_bytes > MAX_TURN_BYTES or total_frame_count > MAX_TURN_FRAMES):
             logger.warning("[CompanionV2] 视频抽帧超过本轮预算 event_ref=%s", prepared.get("event_ref"))
-            for number, _video, placeholder_obj in pending_frame_videos:
+            for number, _video, placeholder_obj, _note in pending_frame_videos:
                 staged.append(TextPart(text=(
                     f"<companion_video_notice>视频 {number} 理解降级：视频抽帧超出本轮上下文预算，未附带画面帧。</companion_video_notice>"
                 )).mark_as_temp())
@@ -2451,13 +2452,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                         f"[视频 {label} 抽帧超出本轮预算未能提供画面，切勿猜测或编造视频内容。]",
                     )
         else:
-            for number, video, placeholder_obj in pending_frame_videos:
-                self._append_core_reply_video_frames(staged, (video,), start_number=number)
+            for number, video, placeholder_obj, note in pending_frame_videos:
+                self._append_core_reply_video_frames(staged, (video,), start_number=number, coverage_note=note)
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
                     neutralize_video_placeholder(
                         placeholder_obj.part,
-                        f"[视频 {label} 已由陪伴提取关键帧（共 {len(video.frames)} 帧），请直接参考画面帧。]",
+                        f"[视频 {label} 已由陪伴提取关键帧（共 {len(video.frames)} 帧）。{note}请直接参考画面帧。]",
                     )
             attached_frame_count = total_frame_count
 

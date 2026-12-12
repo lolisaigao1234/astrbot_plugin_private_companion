@@ -22,7 +22,7 @@ from companion_v2.memory.activity_receipts import RoleReceiptReader
 from companion_v2.proactive.events import answered_in_chat
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState
-from companion_v2.role_work.themes import THEMES
+from companion_v2.role_work.themes import CHOICES, THEMES, theme_of
 from companion_v2.role_profile.configuration import GROUP, OWNER, target_for
 from companion_v2.role_work.journal import JournalContext, JournalKey, JournalKind, MaterialKind
 
@@ -33,6 +33,21 @@ META = {"bvid": "BV1xx411c7mD", "page": 2, "title": "雨声采样", "uploader": 
 ORIGIN = "qq-main:FriendMessage:200"
 NOTES = "最后八秒只剩雨声。"
 VERDICT = {"reaction": "我想把最后那段雨声留给下个晴天。", "like": True, "favorite": True, "follow": False}
+
+
+class WatchThemeTests(unittest.TestCase):
+    def test_each_prompt_choice_matches_its_id_and_label(self):
+        for (theme, label), choice in zip(THEMES.items(), CHOICES.split("、"), strict=True):
+            for value in (theme, label, choice):
+                with self.subTest(value=value):
+                    self.assertEqual(theme_of(value), theme)
+                    self.assertEqual(theme_of(f" {value.swapcase()} "), theme)
+
+    def test_mismatched_incomplete_and_unknown_choices_count_as_other(self):
+        for value in ("food（游戏）", "food（）", "（美食）", "food（美食", "food(美食)", "日常", "美食大全",
+                      "unknown", "", None, []):
+            with self.subTest(value=value):
+                self.assertEqual(theme_of(value), "other")
 
 
 class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
@@ -395,17 +410,18 @@ class VideoWatchTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                        {"name": "杂谈", "weight": 0.5, "theme": "美食大全"}]}))
         await self.api.react(NOTES, META, unified_msg_origin=ORIGIN)
         system_prompt = self.chat.await_args.kwargs["system_prompt"]
-        for theme in ("main_theme", *THEMES):
-            self.assertIn(theme, system_prompt)
+        self.assertIn("main_theme", system_prompt)
+        self.assertIn(CHOICES, system_prompt)
         # No creator evidence this time, but the creator still follows her latest Watch of their work.
-        self.chat.return_value = NS(completion_text=json.dumps({**VERDICT, "main_theme": "日常", "creator_weight": 0}))
+        self.chat.return_value = NS(completion_text=json.dumps({
+            **VERDICT, "main_theme": "vlog（日常/Vlog）", "creator_weight": 0}))
         await self.api.react(NOTES, {**META, "page": 3}, unified_msg_origin=ORIGIN)
         watches = self.app.role_life.activities_for_role(self.life_manager.owner, state=RoleActivityState.COMPLETED)
-        self.assertEqual(sorted(watch.main_theme for watch in watches), ["food", "other"])
+        self.assertEqual(sorted(watch.main_theme for watch in watches), ["food", "vlog"])
         themes = {(item.kind, item.name): item.theme for item in
                   self.app.role_interests.list(self.context, self.clock.now())}
         self.assertEqual(themes, {("topic", "烤肉"): "food", ("topic", "编程"): "tech", ("topic", "杂谈"): "other",
-                                  ("creator", "小溪"): "other", ("topic", "日本ACGN"): None,
+                                  ("creator", "小溪"): "vlog", ("topic", "日本ACGN"): None,
                                   ("topic", "VTuber"): None, ("topic", "内容创作者"): None})
 
     async def test_a_theme_rests_once_it_takes_more_than_its_share_of_recent_watches(self):
