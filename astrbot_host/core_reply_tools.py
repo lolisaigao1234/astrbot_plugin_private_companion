@@ -1020,17 +1020,21 @@ class CoreReplyToolSession:
                 if provider is not None:
                     external.admit(provider.descriptor, self.context, self.application.tasks.now())
                 if action in ("image.edit", "image.mask_edit"):
-                    # An explicit empty inbound selection means this edit only
-                    # uses saved reference_ids. Capturing every current/quoted
-                    # image first can fail on an unrelated local quoted file
-                    # (host_image_location_invalid) before the reference edit
-                    # ever starts.
+                    # The adapter treats an empty artifact_id as absent, but
+                    # even an empty reference list conflicts with an artifact.
+                    artifact_id = arguments.get("artifact_id", "")
+                    only_saved_artifact = (
+                        action == "image.edit"
+                        and isinstance(artifact_id, str) and bool(artifact_id.strip())
+                        and {"reference_ids", "reference_indices", "reference_roles"}.isdisjoint(arguments)
+                    )
                     only_saved_references = (
                         action == "image.edit"
+                        and artifact_id == ""
                         and arguments.get("reference_indices") == []
                         and bool(arguments.get("reference_ids"))
                     )
-                    if not only_saved_references:
+                    if not (only_saved_artifact or only_saved_references):
                         from .core_reply_media import prepare_native_input_images
                         await prepare_native_input_images(self, wrapper)
                 if action in ("reality.camera.observe", "content.work.create", "content.work.save_candidate"):
