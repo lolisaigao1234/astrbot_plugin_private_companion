@@ -1639,11 +1639,11 @@ class MultiHostSession:
                 self._validate_core_group_admission(group_admission, context, captured)
                 # Preparing attachments adds host notes; only these parts are the member's own.
                 member_parts = tuple(getattr(event.message_obj, "message", ()))
-                explicit_group_video = False
+                explicit_group_video = None
                 if event.platform_meta.name == "telegram" and context.scope.kind is ScopeKind.GROUP:
-                    from .core_reply_video_sources import telegram_group_has_video
+                    from .core_reply_video_sources import telegram_group_video_source
 
-                    explicit_group_video = telegram_group_has_video(event.message_obj, captured.quotes)
+                    explicit_group_video = telegram_group_video_source(event.message_obj, captured.quotes)
                 if event.platform_meta.name == "telegram" and (
                     getattr(event.message_obj.raw_message.message, "media_group_id", None)
                     or self.bridge.needs_telegram_media_budget(event)
@@ -2108,7 +2108,7 @@ class MultiHostSession:
                     **({"laya_style_decision": presealed_style_decision} if presealed_style_decision is not None else {}),
                     "turn_id": turn_id,
                     "native_input": captured,
-                    **({"explicit_group_video": True} if explicit_group_video else {}),
+                    **({"explicit_group_video": explicit_group_video} if explicit_group_video else {}),
                     "group_trigger": group_trigger,
                     "native_source_future": source_future,
                     "segmentation_settings": segmentation_settings,

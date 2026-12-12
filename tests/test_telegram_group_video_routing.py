@@ -171,6 +171,10 @@ class TelegramGroupVideoRoutingTests(TelegramHostFixture, unittest.IsolatedAsync
             video=dict(file_id="missing", file_unique_id="missing", width=64, height=48, duration=1))
         request = await self.request(event)
         self.assertIn("send a clip", str(await request.assemble_context()))
+        await self.plugin.restate_companion_core_video_state(event, request)
+        notes = [part for part in request.extra_user_content_parts if "视频附件不可用" in getattr(part, "text", "")]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0]._no_save)
         self.assertEqual((event.get_extra("selected_provider"), self.server.requests), ("chat", []))
         self.assertEqual(video_request_state(request), "absent")
 

@@ -2480,6 +2480,12 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         # Consume this speaker's pending clip even when Telegram refused the explicit video.
         locators = take(key_from_context(context))
+        if state.get("explicit_group_video") == "missing":
+            from astrbot.core.agent.message import TextPart
+            parts = request.extra_user_content_parts
+            notice = "[视频附件不可用，Telegram 未提供文件位置，本轮未读取该视频。]"
+            if not any(getattr(part, "text", None) == notice for part in parts):
+                parts.append(TextPart(text=notice).mark_as_temp())
         if not locators or state.get("explicit_group_video"):
             return
         from .astrbot_host.core_reply_perception import extract_video_question, video_request_state

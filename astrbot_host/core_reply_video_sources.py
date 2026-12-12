@@ -137,7 +137,7 @@ def file_is_video(part):
     return False
 
 
-def telegram_group_has_video(message, quotes):
+def telegram_group_video_source(message, quotes) -> str | None:
     """Check authenticated group components before Telegram intake replaces refused media."""
     from astrbot.core.message.components import File, Reply, Video
 
@@ -154,8 +154,10 @@ def telegram_group_has_video(message, quotes):
     # from later updates that are not in the first update's native message.
     raw = message.raw_message.message
     parts = message.message
-    if native_video(raw) or any(is_video(part) for part in parts):
-        return True
+    if any(is_video(part) for part in parts):
+        return "attached"
+    if native_video(raw):
+        return "attached" if raw.document and any(type(part) is File for part in parts) else "missing"
     original = raw.reply_to_message
     for quote in quotes:
         if (not original or str(original.message_id) != quote.message_id
@@ -163,15 +165,20 @@ def telegram_group_has_video(message, quotes):
             continue
         # A selected caption has only Plain in the SDK reply chain. Its verified
         # original can rule out a previous clip, never authorize a download.
-        if native_video(original):
-            return True
-        # A document's video suffix may be present only on the SDK file location.
         reply = parts[quote.position] if quote.position < len(parts) else None
-        if (original.document and isinstance(reply, Reply) and str(reply.id) == quote.message_id
-                and str(reply.sender_id) == quote.sender_id
-                and any(type(item) is File and file_is_video(item) for item in reply.chain or ())):
-            return True
-    return False
+        chain = ()
+        if (isinstance(reply, Reply) and str(reply.id) == quote.message_id
+                and str(reply.sender_id) == quote.sender_id):
+            chain = reply.chain or ()
+        if native_video(original):
+            if getattr(quote, "selection_offset", None) is not None:
+                return "selected_caption"
+            expected = File if original.document else Video
+            return "attached" if any(type(item) is expected for item in chain) else "missing"
+        # A document's video suffix may be present only on the SDK file location.
+        if original.document and any(type(item) is File and file_is_video(item) for item in chain):
+            return "attached"
+    return None
 
 
 def video_positions(event, *, video_type, component_reader=None, limit=MAX_VIDEOS):
