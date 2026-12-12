@@ -168,6 +168,8 @@ async def receive_wardrobe_command(controller, event, *, target=None):
         return Outcome.failed(error.code, str(error))
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return Outcome.failed("wardrobe_source_invalid", "the native command could not be verified")
+    if receipt.get("state") == "unknown" or receipt.get("delivery_unknown") is True:
+        return Outcome.failed("wardrobe_reply_delivery_unknown", "delivery of the wardrobe receipt is unconfirmed")
     if receipt.get("state") != "delivered":
         return Outcome.failed("wardrobe_reply_not_sent", "the wardrobe receipt could not be delivered")
     return Outcome.success(text)

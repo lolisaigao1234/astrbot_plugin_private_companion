@@ -58,26 +58,40 @@ class WardrobeFixture:
 
 
 class OneBotWardrobeTests(WardrobeFixture, MultiFixture, unittest.IsolatedAsyncioTestCase):
-    async def test_native_private_text_requires_the_whole_original_onebot_message(self):
-        from aiocqhttp import Event
+    async def asyncSetUp(self):
         from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
         from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import AiocqhttpAdapter
         self.types = replace(self.types, event=AiocqhttpMessageEvent)
         self.controller = self.make_controller()
         await self.start_wardrobe("first", "role-a")
-        adapter = object.__new__(AiocqhttpAdapter)
-        adapter.bot, adapter.metadata = self.native.platform.client, self.native.platform.meta()
-        text = "陪伴 衣柜新增 风衣"
+        self.adapter = object.__new__(AiocqhttpAdapter)
+        self.adapter.bot, self.adapter.metadata = self.native.platform.client, self.native.platform.meta()
+
+    async def event_for(self, number):
+        from aiocqhttp import Event
+        raw = Event(post_type="message", message_type="private", sub_type="friend", message_id=number,
+            user_id=200, self_id=100, sender={"user_id": 200}, time=int(self.clock.now().timestamp()),
+            message=[{"type": "text", "data": {"text": "陪伴 衣柜新增 风衣"}}])
+        event = self.adapter.create_event(await self.adapter.convert_message(raw))
+        event.created_at = self.clock.now().timestamp()
+        return event, raw
+
+    async def test_native_private_text_requires_the_whole_original_onebot_message(self):
         for number, expected in ((10, 0), (11, 1)):
-            raw = Event(post_type="message", message_type="private", sub_type="friend", message_id=number,
-                user_id=200, self_id=100, sender={"user_id": 200}, time=int(self.clock.now().timestamp()),
-                message=[{"type": "text", "data": {"text": text}}])
-            event = adapter.create_event(await adapter.convert_message(raw))
-            event.created_at = self.clock.now().timestamp()
+            event, raw = await self.event_for(number)
             if number == 10:
                 raw.message.insert(0, {"type": "reply", "data": {"id": "7"}})
             await receive_wardrobe_command(self.controller, event)
             self.assertEqual(self.inventory()["wardrobe_counts"]["active"], expected)
+
+    async def test_onebot_receipt_timeout_is_unconfirmed_and_never_retried(self):
+        event, _ = await self.event_for(10)
+        api = self.adapter.bot._api._wsr_api
+        api.error = TimeoutError("synthetic transport detail")
+        outcome = await receive_wardrobe_command(self.controller, event)
+        self.assertEqual(outcome.failure.code, "wardrobe_reply_delivery_unknown")
+        self.assertEqual([action for action, _ in api.calls], ["send_private_msg"])
+        self.assertEqual(self.inventory()["wardrobe_counts"]["active"], 1)
 
 
 class WardrobeCommandTests(WardrobeFixture, TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
@@ -106,6 +120,15 @@ class WardrobeCommandTests(WardrobeFixture, TelegramHostFixture, unittest.Isolat
         session, chain = self.platform.send_by_session.await_args.args
         self.assertEqual(str(session), f"tg-main:FriendMessage:{OWNER}")
         return chain.chain[0].text
+
+    async def test_telegram_receipt_timeout_and_refusal_have_distinct_ledger_reasons(self):
+        self.platform.send_by_session.side_effect = [TimeoutError("synthetic transport detail"), False]
+        for number, name in ((10, "风衣"), (11, "衬衫")):
+            await self.command(number, "陪伴 衣柜新增 " + name)
+        rows = self.app.runtime.read_all("SELECT reason_code FROM inbound_no_replies ORDER BY rowid", ())
+        self.assertEqual([row["reason_code"] for row in rows],
+                         ["wardrobe_reply_delivery_unknown", "wardrobe_reply_not_sent"])
+        self.assertEqual(self.inventory()["wardrobe_counts"]["active"], 2)
 
     async def test_ninth_text_item_appears_in_dashboard_with_references_off(self):
         for index in range(8):
