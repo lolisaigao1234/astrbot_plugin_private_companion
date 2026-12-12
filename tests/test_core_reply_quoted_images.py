@@ -22,6 +22,9 @@ from astrbot_host.core_reply_tools import inject_core_reply_tools
 from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.capabilities.repositories import CapabilityRepository
+from companion_v2.conversation.media.output_settings import (
+    GROUP as OUTPUT_GROUP, ImageOutputConfigurationOwner, configuration_fields as output_fields,
+)
 from companion_v2.conversation.native_tool_sources import native_input_images
 from companion_v2.conversation.recalls import MessageRecall
 from companion_v2.execution.models import TaskContext, digest, require
@@ -30,7 +33,7 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.group_audience import group_audience
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.references.configuration import (
-    GROUP as REFERENCE_GROUP, ReferenceConfigurationOwner, configuration_fields, target_for,
+    GROUP as REFERENCE_GROUP, ReferenceConfigurationOwner, configuration_fields,
 )
 from companion_v2.references.models import (
     ContentDigest, ReferenceAsset, ReferenceKind, ReferenceRole, ReferenceSource,
@@ -49,8 +52,8 @@ def image(raw):
 
 
 class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = image_support.CoreReplyImagesTests.asyncSetUp
     call = image_support.CoreReplyImagesTests.call
+    configure_images = image_support.CoreReplyImagesTests.configure_images
     result = image_support.CoreReplyImagesTests.result
     assert_no_reply_work = image_support.CoreReplyImagesTests.assert_no_reply_work
 
@@ -69,6 +72,11 @@ class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.Isolat
             bot_id=SCOPE.bot_id, enabled=True, expected_revision=0, observed_at=NOW))
         self.allow_images(SCOPE)
         self.authorize_override = None
+
+    async def asyncSetUp(self):
+        await image_support.CoreReplyImagesTests.asyncSetUp(self)
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
 
     def allow_images(self, scope):
         for capability in self.package.capabilities:
@@ -118,6 +126,84 @@ class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.Isolat
         if scope.kind is ScopeKind.GROUP:
             result["group_id"] = scope.native_scope_id
         return {**result, **changes}
+
+    async def generate_artifact(self):
+        event, request = self.bind("saved-original", [])
+        generated = await self.call(event, request, "image.generate", {"prompt": "红色"}, "generate")
+        return self.result(generated, "red")["artifact_ids"][0]
+
+    async def test_saved_artifact_edit_ignores_stale_attachment_and_unverified_quote(self):
+        artifact = await self.generate_artifact()
+
+        async def dispatch(action, **parameters):
+            lookups.append(action)
+            if action == "get_msg":
+                return {"data": self.raw("bot-quote", SCOPE.account_id, image_bytes("green"))}
+            return {"messages": []}
+
+        for part, code in (
+            (Image.fromFileSystem(self.root / "missing.png"), "host_image_location_invalid"),
+            (Reply(id="bot-quote", sender_id=SCOPE.account_id), "host_quote_scope_mismatch"),
+        ):
+            with self.subTest(code=code):
+                lookups = []
+                event, request = self.bind(code, [part], dispatch=dispatch)
+                arguments = {"prompt": "改成蓝色", "artifact_id": artifact}
+                edited = await self.call(event, request, "image.edit", arguments, "saved-edit")
+                self.result(edited, "blue")
+                replay = await self.call(event, request, "image.edit", arguments, "saved-edit")
+                self.assertEqual(replay.content, edited.content)
+                self.assertEqual(lookups, [])
+                references = self.image_backend.calls[-1][1]
+                self.assertEqual([(ref.reference_id, ref.data) for ref in references],
+                                 [(artifact, image_bytes("red"))])
+                ordinary = await self.call(event, request, "image.edit", {"prompt": "改成蓝色"}, "ordinary")
+                self.assertEqual(json.loads(ordinary)["code"], code)
+                masked = await self.call(event, request, "image.mask_edit",
+                    {"prompt": "改成蓝色", "source_index": 0, "mask_index": 1}, "mask")
+                self.assertEqual(json.loads(masked)["code"], code)
+        self.assertEqual([call.operation for call, _ in self.image_backend.calls], ["generate", "edit", "edit"])
+
+    async def test_blank_artifact_ids_and_mixed_edits_still_check_the_attachment(self):
+        artifact = await self.generate_artifact()
+        event, request = self.bind("mixed-sources", [Image.fromFileSystem(self.root / "missing.png")])
+        for index, selection in enumerate((
+            {"artifact_id": ""},
+            {"artifact_id": "  "},
+            {"artifact_id": artifact, "reference_ids": []},
+            {"artifact_id": artifact, "reference_indices": []},
+            {"artifact_id": artifact, "reference_roles": []},
+            {"artifact_id": artifact, "reference_indices": [0], "reference_roles": ["edit_source"]},
+            {"artifact_id": artifact, "reference_ids": ["saved-identity"], "reference_indices": []},
+        )):
+            with self.subTest(selection=selection):
+                result = await self.call(event, request, "image.edit",
+                    {"prompt": "改成蓝色", **selection}, f"mixed-{index}")
+                self.assertEqual(json.loads(result)["code"], "host_image_location_invalid")
+        self.assertEqual(len(self.image_backend.calls), 1)
+
+    async def test_saved_artifact_edit_still_requires_access_to_the_original(self):
+        artifact = await self.generate_artifact()
+        stale = Image.fromFileSystem(self.root / "missing.png")
+        event, request = self.bind("missing-artifact", [stale])
+        for identifier, code in ((42, "invalid_tool_arguments"), (artifact + "-forged", "image_artifact_not_found")):
+            with self.subTest(identifier=identifier):
+                denied = await self.call(event, request, "image.edit",
+                    {"prompt": "改成蓝色", "artifact_id": identifier}, code)
+                self.assertEqual(json.loads(denied)["code"], code)
+
+        arguments = {"prompt": "改成蓝色", "artifact_id": artifact}
+        self.authorize_override = Outcome.failed("revoked", "the admitted event was revoked")
+        revoked = await self.call(event, request, "image.edit", arguments, "revoked")
+        self.assertEqual(json.loads(revoked)["code"], "revoked")
+        self.authorize_override = None
+
+        self.use_group()
+        event, request = self.bind("other-scope", [stale])
+        foreign = json.loads(await self.call(event, request, "image.edit", arguments, "foreign"))
+        self.assertEqual((foreign["state"], foreign["effect"], foreign["code"]),
+                         ("failed", "not_committed", "image_artifact_not_found"))
+        self.assertEqual(len(self.image_backend.calls), 1)
 
     async def test_embedded_quote_edit_uses_sdk_attachment_order_and_keeps_original_sender(self):
         source = image_bytes("green")
@@ -223,15 +309,10 @@ class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.Isolat
         self.result(received, "blue")
         self.assertEqual(self.image_backend.calls[0][1][0].data, original)
 
-    async def test_quoted_pose_and_saved_identity_reach_backend_in_order(self):
-        pose = image_bytes("green")
+    def save_identity(self):
         identity = image_bytes("purple")
-        cached = self.root / "quoted-pose.png"
-        cached.write_bytes(pose)
-        ReferenceConfigurationOwner(self.app.runtime).write(
-            target_for(self.context), configuration_fields(),
-            changes={REFERENCE_GROUP + ".enabled": True}, reset=(),
-            expected_revision=0, observed_at=self.clock.now())
+        self.configure_images(ReferenceConfigurationOwner(self.runtime), configuration_fields(),
+                              {REFERENCE_GROUP + ".enabled": True})
         asset = ReferenceAsset(
             "saved-identity", ReferenceKind.REFERENCE_IMAGE, ReferenceRole.IDENTITY,
             ContentDigest(hashlib.sha256(identity).hexdigest()), len(identity), "image/png",
@@ -239,6 +320,26 @@ class CoreReplyQuotedImageTests(NativeImageFixture, HostFixture, unittest.Isolat
             created_at=self.clock.now())
         ReferenceAssetRepository(self.app.runtime).put(
             owner_key(self.context), asset, created_at=self.clock.now(), payload=identity)
+        return identity
+
+    async def test_saved_reference_only_edit_still_ignores_stale_attachments(self):
+        identity = self.save_identity()
+        event, request = self.bind("saved-reference", [Image.fromFileSystem(self.root / "missing.png")])
+        for index, extra in enumerate(({}, {"artifact_id": ""})):
+            with self.subTest(extra=extra):
+                result = await self.call(event, request, "image.edit", {
+                    "prompt": "保留角色身份", "reference_ids": ["saved-identity"],
+                    "reference_indices": [], "reference_roles": ["identity"], **extra,
+                }, f"saved-reference-{index}")
+                self.result(result, "blue")
+                self.assertEqual([(ref.role, ref.data) for ref in self.image_backend.calls[-1][1]],
+                                 [("identity", identity)])
+
+    async def test_quoted_pose_and_saved_identity_reach_backend_in_order(self):
+        pose = image_bytes("green")
+        identity = self.save_identity()
+        cached = self.root / "quoted-pose.png"
+        cached.write_bytes(pose)
 
         async def dispatch(action, **parameters):
             raw = self.raw("pose-quote", SCOPE.native_scope_id, pose)
