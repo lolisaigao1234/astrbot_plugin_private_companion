@@ -531,12 +531,18 @@ def compress_video(
                     if probe_rem > 0
                     else None
                 )
+                # -fs can stop a successful encode early even without -t. Allow
+                # 100 ms for frame boundaries and container timestamp rounding.
+                ended_early = (
+                    original_duration is not None and out_duration is not None
+                    and out_duration + 0.1 < original_duration
+                )
                 return CompressionResult(
                     content=out_bytes,
                     mime_type="video/mp4",
                     compressed=True,
-                    truncated=plan.truncate_to is not None,
-                    duration_s=out_duration or effective_duration,
+                    truncated=plan.truncate_to is not None or ended_early,
+                    duration_s=out_duration,
                     original_duration_s=original_duration,
                     original_bytes=len(raw),
                 )

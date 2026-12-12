@@ -13,10 +13,13 @@ from companion_v2.conversation.media.output_settings import (
     SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
 )
 from companion_v2.execution.models import TaskError
+from companion_v2.references.daily_outfit import outfit_local_date, parse_daily_outfit_image_id
 from companion_v2.references.prompts import (
     DAILY_OUTFIT_REFERENCE_INSTRUCTION,
     IMAGE_REFERENCE_INSTRUCTION,
     TEXT_WARDROBE_INSTRUCTION,
+    reference_material_for_turn,
+    requests_outfit_change,
     text_wardrobe_material,
 )
 
@@ -491,7 +494,30 @@ def _reference_date(session):
              if isinstance(snapshot, Mapping) else None)
     if isinstance(clock, Mapping):
         timezone_name = clock.get("timezone") or timezone_name
-    return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
+    return outfit_local_date(getattr(session.application, "daily_outfit", None), session.context, at,
+                             fallback_timezone=timezone_name)
+
+
+def _without_daily_clothing(arguments, original, garment_id):
+    """Saved roles follow inbound roles. Never drop or reorder a user-selected image."""
+    ids = arguments["reference_ids"]
+    roles = arguments.get("reference_roles")
+    indices = arguments.get("reference_indices")
+    offset = len(roles) - len(ids) if roles is not None else 0
+    if offset < 0 or (roles is not None and indices is not None and offset != len(indices)):
+        return arguments  # Leave invalid selections to the normal reference validator.
+    keep = [i for i, value in enumerate(ids)
+            if (value != garment_id and not parse_daily_outfit_image_id(value))
+            or (roles is not None and roles[offset + i] != "outfit")]
+    if len(keep) == len(ids):
+        return arguments
+    inbound = indices if indices is not None else getattr(original, "images", ())
+    if not keep and not inbound and not offset:
+        return {k: v for k, v in arguments.items() if k not in {"reference_ids", "reference_roles", "reference_indices"}}
+    result = {**arguments, "reference_ids": [ids[i] for i in keep]}
+    if roles is not None:
+        result["reference_roles"] = [*roles[:offset], *(roles[offset + i] for i in keep)]
+    return result
 
 
 def resolve_identity_reference_call(session, action, arguments):
@@ -503,6 +529,16 @@ def resolve_identity_reference_call(session, action, arguments):
     """
     if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
         return action, arguments
+    removed_outfit = False
+    if action == "image.edit" and arguments.get("reference_ids") and not arguments.get("artifact_id"):
+        original = (getattr(session, "prepared", None) or {}).get("native_input")
+        if requests_outfit_change(getattr(original, "text", "")):
+            garment_id = getattr(session, "state", {}).get("_image_daily_garment_id")
+            filtered = _without_daily_clothing(arguments, original, garment_id)
+            removed_outfit = filtered is not arguments
+            arguments = filtered
+            if "reference_ids" not in arguments:
+                action = "image.generate"
     if arguments.get("use_identity_reference") is False:
         if "identity" in (arguments.get("reference_roles") or ()):
             raise TaskError("image_identity_reference_conflict", "identity opt-out cannot select an identity reference")
@@ -515,7 +551,7 @@ def resolve_identity_reference_call(session, action, arguments):
     if intent["subject_mode"] != "character":
         return action, arguments
     if action == "image.edit" and (
-            not arguments.get("reference_ids") or not roles
+            (not arguments.get("reference_ids") and not removed_outfit) or not roles
             or any(role in {"edit_source", "edit_mask", "continuity"} for role in roles)):
         return action, arguments
     material = getattr(session, "state", {}).get("_image_reference_material") or {}
@@ -625,6 +661,7 @@ def _attachment_guidance(session):
 def inject_core_image_prompt(session, request, offered, values):
     """Keep configuration in system and per-turn hints in the turn suffix."""
     session.state.pop("_image_reference_material", None)
+    session.state.pop("_image_daily_garment_id", None)
     actions = tuple(item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS)
     if not actions or values is None:
         set_system_instruction(request, "image_output")
@@ -724,6 +761,11 @@ def inject_core_image_prompt(session, request, offered, values):
         if owner is not None:
             try:
                 material = owner.prompt_material(session.context, local_date=_reference_date(session))
+                original = session.prepared.get("native_input")
+                daily = material.get("daily_outfit") if isinstance(material, dict) else None
+                if has_edit and isinstance(daily, dict) and daily.get("asset_id"):
+                    session.state["_image_daily_garment_id"] = daily["asset_id"]
+                material = reference_material_for_turn(material, getattr(original, "text", ""))
                 if has_edit:
                     if isinstance(material, dict) and (
                         material.get("references") or material.get("wardrobe") or material.get("daily_outfit")

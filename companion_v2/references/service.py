@@ -21,9 +21,11 @@ from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, normalize_utc
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.storage.runtime import StorageRuntime
 
-from .daily_outfit import DAILY_OUTFIT_IMAGE_PREFIX, load_daily_outfit_record
+from .daily_outfit import DAILY_OUTFIT_IMAGE_PREFIX, load_daily_outfit_record, outfit_local_date
 from .models import (ContentDigest, ReferenceAsset, ReferenceKind, ReferenceRole,
                      ReferenceSource, ReferenceState, WardrobeItem)
+from .outfit_season import allows_daily_garment
+from .prompts import selected_outfit_text
 from .repositories import ReferenceAssetRepository
 
 
@@ -31,6 +33,10 @@ REGISTER_ACTION = "reference.register"
 USE_ACTION = "reference.use"
 WARDROBE_ACTION = "wardrobe.manage"
 OWNED_REFERENCE_PREFIX = "role-reference:"
+
+
+def _wardrobe_prompt_enabled(options):
+    return options["enabled"] and options["prompt_enabled"]
 
 
 def role_owner(context):
@@ -276,7 +282,8 @@ class ReferenceAssetService:
         options = self.daily_outfit_options(context)
         if not options["enabled"]:
             return ()
-        return self.list_items(context)
+        day = outfit_local_date(self.daily_outfit, context, self.tasks.now(), fallback_timezone="Asia/Shanghai")
+        return tuple(item for item in self.list_items(context) if allows_daily_garment(day, item))
 
     def prepare_daily_outfit(self, context, *, local_date):
         """Persist the role's daily outfit choice before a read-only prompt snapshot."""
@@ -290,11 +297,25 @@ class ReferenceAssetService:
         wardrobe = self.wardrobe.read(context, now)
         if not wardrobe["enabled"]:
             return None
-        candidates = self.assets.list_items(self.owner(context))
         return self.assets.choose_daily_item(self.owner(context), local_date,
-            rotation_days=options["rotation_days"], candidates=candidates, created_at=now)
+            rotation_days=options["rotation_days"], created_at=now)
 
     # --- wardrobe prompt material -------------------------------------------------
+
+    def selected_outfit_prompt(self, context, at, *, fallback_timezone):
+        """Private text-only plan, independent of the Image catalog or any generated photo."""
+        now, options = self._admit(context, USE_ACTION, require_enabled=False)
+        if (context.scope.kind is not ScopeKind.PRIVATE or not options["daily_outfit_enabled"]
+                or self.wardrobe is None):
+            return None
+        wardrobe = self.wardrobe.read(context, now)
+        if not _wardrobe_prompt_enabled(wardrobe):
+            return None
+        local_date = outfit_local_date(self.daily_outfit, context, at, fallback_timezone=fallback_timezone)
+        selected = self.assets.daily_outfit_item(self.owner(context), local_date)
+        if selected is None:
+            return None
+        return {"local_date": local_date, "prompt": selected_outfit_text(selected)}
 
     def wardrobe_options(self, context):
         """The role's wardrobe switches, or permissive defaults when unwired."""
@@ -304,6 +325,16 @@ class ReferenceAssetService:
                     "image_max_count": 3, "tendency": "", "image_prompt": ""}
         return self.wardrobe.read(context, now)
 
+    def wardrobe_prompt_options(self, context):
+        """A daily selection and the photo made from it require the same wardrobe access."""
+        try:
+            options = self.wardrobe_options(context)
+        except TaskError as error:
+            if error.code not in REVOCABLE_ABSENCE_CODES:
+                raise
+            return None
+        return options if _wardrobe_prompt_enabled(options) else None
+
     def wardrobe_material(self, context):
         """What the wardrobe may contribute to one turn, or nothing at all.
 
@@ -312,62 +343,60 @@ class ReferenceAssetService:
         the ceiling bounds the material, it does not truncate stored items.
         """
         options = self.wardrobe_options(context)
-        if not options["enabled"] or not options["prompt_enabled"]:
+        if not _wardrobe_prompt_enabled(options):
             return {"tendency": "", "items": ()}
         items = self.assets.list_items(self.owner(context), limit=options["prompt_max_items"])
         return {"tendency": options["tendency"], "items": items}
 
     def prompt_material(self, context, *, local_date):
         """Return bounded, role-scoped references and wardrobe guidance for Image."""
+        # A management choice can change between reading the photo and its text.
+        with self.runtime.read_snapshot():
+            return self._prompt_material(context, local_date)
+
+    def _prompt_material(self, context, local_date):
         from datetime import date
         if type(local_date) is not str or date.fromisoformat(local_date).isoformat() != local_date:
             raise TaskError("daily_outfit_date_invalid", "daily outfit selection requires a local ISO date")
         now, reference_options = self._admit(context, USE_ACTION, require_enabled=False)
-        references_enabled = bool(reference_options["enabled"])
+        owner = self.owner(context)
         references = []
-        if references_enabled:
-            for asset in self.assets.list(self.owner(context)):
+        if reference_options["enabled"]:
+            for asset in self.assets.list(owner):
                 if not asset.media_ref.startswith(OWNED_REFERENCE_PREFIX):
                     continue
-                roles = self.assets.roles_of(self.owner(context), asset.asset_id)
+                roles = self.assets.roles_of(owner, asset.asset_id)
                 references.append({"id": asset.asset_id, "label": asset.label, "roles": roles,
-                                   "usage": self.assets.usage_of(self.owner(context), asset.asset_id)})
+                                   "usage": self.assets.usage_of(owner, asset.asset_id)})
         material = {"references": tuple(references), "wardrobe": None, "daily_outfit": None}
-        if context.scope.kind is ScopeKind.GROUP:
+        if context.scope.kind is not ScopeKind.PRIVATE:
             return material
         photo = self._outfit_photo(context, now, reference_options)
-        if photo is not None:
+        if photo is not None and photo["local_date"] == local_date:
             reference = {"id": photo["image_id"], "label": "今日穿搭图", "roles": (ReferenceRole.OUTFIT,)}
             material["references"] = (reference, *references)
             material["daily_outfit_photo"] = {"id": photo["image_id"], "local_date": photo["local_date"]}
-        try:
-            wardrobe_options = self.wardrobe_options(context)
-        except TaskError as error:
-            if error.code not in REVOCABLE_ABSENCE_CODES:
-                raise
+        wardrobe_options = self.wardrobe_prompt_options(context)
+        if wardrobe_options is None:
             return material
-        if not wardrobe_options["enabled"] or not wardrobe_options["prompt_enabled"]:
-            return material
-        items = self.assets.list_items(self.owner(context), limit=wardrobe_options["prompt_max_items"])
+        limit = wardrobe_options["prompt_max_items"]
+        items = self.assets.list_items(owner, limit=limit)
+        selected = (self.assets.daily_outfit_item(owner, local_date)
+                    if reference_options["daily_outfit_enabled"] else None)
+        if selected is not None:
+            items = (selected, *(item for item in items if item.item_id != selected.item_id))[:limit]
+        outfit_ids = {ref["id"] for ref in references if ReferenceRole.OUTFIT.value in ref["roles"]}
         wardrobe = {"tendency": wardrobe_options["tendency"],
                     "image_prompt": wardrobe_options["image_prompt"],
                     "items": tuple({"id": item.item_id, "name": item.name,
                                     "description": item.description, "tags": item.tags,
-                                    "asset_id": item.asset_id if references_enabled else None} for item in items)}
+                                    "asset_id": item.asset_id if item.asset_id in outfit_ids else None} for item in items)}
         daily = None
-        if reference_options["daily_outfit_enabled"]:
-            selected = self.assets.daily_outfit_item(self.owner(context), local_date)
-            if selected is not None:
-                outfit_asset_id = None
-                if references_enabled and selected.asset_id is not None:
-                    linked = self.assets.get(self.owner(context), selected.asset_id)
-                    if (linked is not None and linked.state is ReferenceState.ACTIVE
-                            and ReferenceRole.OUTFIT.value in self.assets.roles_of(self.owner(context), linked.asset_id)):
-                        outfit_asset_id = linked.asset_id
-                daily = {"local_date": local_date, "rotation_days": reference_options["daily_outfit_rotation_days"],
-                         "item_id": selected.item_id, "name": selected.name,
-                         "description": selected.description, "tags": selected.tags,
-                         "asset_id": outfit_asset_id}
+        if selected is not None:
+            daily = {"local_date": local_date, "rotation_days": reference_options["daily_outfit_rotation_days"],
+                     "item_id": selected.item_id, "name": selected.name,
+                     "description": selected.description, "tags": selected.tags,
+                     "asset_id": selected.asset_id if selected.asset_id in outfit_ids else None}
         return {**material, "wardrobe": wardrobe, "daily_outfit": daily}
 
     def outfit_image_budget(self, context):

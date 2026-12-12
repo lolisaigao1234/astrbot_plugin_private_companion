@@ -15,6 +15,7 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
+from companion_v2.adapters.astrbot.native import event_platform_name
 from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
 from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, resolve_agenda_action
 from companion_v2.conversation.interaction_tools import POKE_ACTION, POKE_SPEC
@@ -207,11 +208,13 @@ def group_tool_manifest(offered, profile, *, allow_camera=False):
     filtered.sort(key=lambda item: order.get(item.spec.action, len(order)))
     return tuple(filtered)
 
-TOOL_INSTRUCTION = """陪伴工具作用于当前会话与角色，日常聊天可直接回应，需要行动时再调用。工具材料供参考，按实际结果说明：查不到不证明从未发生；unknown 表示结果暂未确认，既不证明成功，也不证明失败或保存丢失。自然说明尚未确认，不编造已经拍好、生成后丢失等过程，也不更换调用编号或引导用户重做同一未知操作。只能用该能力提供的查询方式核对，其他工具查不到不能改变原操作状态。提醒登记不代表平台发送。
+_COMMON_TOOL_INSTRUCTION = """陪伴工具作用于当前会话与角色，日常聊天可直接回应，需要行动时再调用。工具材料供参考，按实际结果说明：查不到不证明从未发生；unknown 表示结果暂未确认，既不证明成功，也不证明失败或保存丢失。自然说明尚未确认，不编造已经拍好、生成后丢失等过程，也不更换调用编号或引导用户重做同一未知操作。只能用该能力提供的查询方式核对，其他工具查不到不能改变原操作状态。提醒登记不代表平台发送。
 证据句柄用于工具，当前消息需作为证据时先调用 turn.evidence；记忆提议引用本轮提供的真实句柄。来源通常不打断聊天，被追问时再自然说明。
 对方接受刚提出的具体游戏、共处或通话邀请时，调用当前开放的对应工具创建或接续活动，以成功结果为准；回执含链接时给出完整房间链接，已私发时只告知发起人查收私聊，不用口头报坐标代替真实对局。不编链接，不在入口未就绪或工具未开放时声称已建房、开局或拨通。
 按完整本轮原话分清双方先手与颜色，已被更正的旧选择不沿用。human_side 是用户方：五子棋中“你执黑”“你先下”或点名角色“黑先”表示角色黑、用户白，human_side=white；“我执黑”“我先下”才是 human_side=black。
-access_scope=same_device 的链接仅供运行 AstrBot 的电脑使用；public_access=unavailable 表示公网入口未就绪，不能把本机链接说成手机或外网入口。
+access_scope=same_device 的链接仅供运行 AstrBot 的电脑使用；public_access=unavailable 表示公网入口未就绪，不能把本机链接说成手机或外网入口。"""
+# The configuration preview shows the complete guidance. Live requests follow the mounted tools.
+TOOL_INSTRUCTION = _COMMON_TOOL_INSTRUCTION + """
 对方明确点名要你戳一戳/拍一拍某个人时，调用 interaction.poke，target 用对方给出的昵称、群名片或 QQ；只戳被点名的人，不猜同名，同一轮对同一人只戳一次。不要用文字假装已经戳过；结果未知时如实说明，不重复调用。"""
 EVIDENCE_SPEC = ToolSpec("turn.evidence", "读取本轮已认证发言的证据句柄，供记忆、日历、成长和关系提案使用。",
                         encode({"type": "object", "properties": {}, "additionalProperties": False}))
@@ -357,6 +360,64 @@ def observe_core_tool_calls(event, response, run_context):
 class _OfferedTool:
     spec: Any
     owner: str
+
+
+@dataclass
+class _AutoImageDelivery:
+    """Keep only the review decision and platform outcome on the admitted turn."""
+
+    approved: tuple[int, ...]
+    review_notice: str
+    state: str = "pending"
+
+    async def send(self, event, core, outbound):
+        send = core.get("_original_send")
+        if not self.approved:
+            self.state = "blocked"
+        elif core.get("send_unknown"):
+            self.state = "not_sent"
+        elif not callable(send):
+            self.state = "failed"
+        else:
+            from .core_reply_native_send import native_send_result, observe_native_tool_delivery
+            core["send_attempts"] += 1
+            observe_native_tool_delivery(event, core, "started")
+            try:
+                sent = await native_send_result(event, outbound, send(outbound))
+            except BaseException as error:
+                self.state = "unknown"
+                core["send_unknown"] += 1
+                observe_native_tool_delivery(event, core, "unknown")
+                # Preserve cancellation and process exits, never forward platform errors.
+                if not isinstance(error, Exception):
+                    raise
+            else:
+                self.state = "failed" if sent is False else "delivered"
+                core["send_failed" if sent is False else "send_returns"] += 1
+                observe_native_tool_delivery(event, core, "failed" if sent is False else "returned", sent)
+            finally:
+                observe_native_tool_delivery(event, core, "finished")
+
+    def receipt(self, image_count):
+        delivered = self.state == "delivered"
+        count = len(self.approved) if delivered else 0
+        summary = {
+            "delivered": (f"图片生成并已自动投递给当前会话（共 {count} 张）。"
+                          "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"),
+            "blocked": (f"图片已生成，但未通过群聊安全审核（{self.review_notice}），已拦截群聊发送。"
+                        "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"),
+            "pending": "图片已生成，正在自动投递。请勿重复生成或发送。",
+            "unknown": "图片已生成，自动投递结果尚未确认。请勿重复生成或发送。",
+            "failed": "图片已生成，但平台未接受自动投递。请勿重复生成或发送。",
+            "not_sent": "图片已生成，本轮先前的投递结果尚未确认，本次未发送。请勿重试。",
+        }
+        receipt = {"delivery_mode": "auto_send", "delivery_state": self.state, "delivered": delivered,
+                   "delivered_image_count": count, "status_summary": summary[self.state]}
+        if len(self.approved) < image_count:
+            receipt.update(blocked_image_count=image_count - len(self.approved), image_review_reason=self.review_notice)
+        if self.state == "blocked":
+            receipt["blocked_by_image_review"] = True
+        return receipt
 
 
 class CoreReplyFunctionTool(FunctionTool):
@@ -566,7 +627,7 @@ class CoreReplyToolSession:
                     context, (spec.action for spec in native_tools)))
         offered.append(_OfferedTool(EVIDENCE_SPEC, "evidence"))
         if (context.scope.kind in (ScopeKind.GROUP, ScopeKind.PRIVATE)
-                and getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "") != "wechat_native"):
+                and event_platform_name(self.event) not in ("wechat_native", "telegram")):
             offered.append(_OfferedTool(POKE_SPEC, "interaction"))
         if self.context.scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"):
             # Expose camera strictly by window/role configuration (already
@@ -851,12 +912,15 @@ class CoreReplyToolSession:
             result[str(account_id)] = tuple(value for value in values if value)
         return result
 
-    def assert_current(self):
+    def _assert_current_event(self):
         if (self.event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self.state
                 or self.state.get("prepared") is not self.prepared):
             raise TaskError("core_tool_context_changed", "the original admitted tool context changed")
         from .core_reply import assert_core_reply_connection
         assert_core_reply_connection(self.event)
+
+    def assert_current(self):
+        self._assert_current_event()
         self.application.require_running()
 
     async def authorize(self, wrapper):
@@ -895,6 +959,8 @@ class CoreReplyToolSession:
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
             validate(arguments, schema)
+            # AstrBot caches the result under the requested tool, even if references change the route.
+            requested_action = action
             image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
@@ -965,17 +1031,21 @@ class CoreReplyToolSession:
                 if provider is not None:
                     external.admit(provider.descriptor, self.context, self.application.tasks.now())
                 if action in ("image.edit", "image.mask_edit"):
-                    # An explicit empty inbound selection means this edit only
-                    # uses saved reference_ids. Capturing every current/quoted
-                    # image first can fail on an unrelated local quoted file
-                    # (host_image_location_invalid) before the reference edit
-                    # ever starts.
+                    # The adapter treats an empty artifact_id as absent, but
+                    # even an empty reference list conflicts with an artifact.
+                    artifact_id = arguments.get("artifact_id", "")
+                    only_saved_artifact = (
+                        action == "image.edit"
+                        and isinstance(artifact_id, str) and bool(artifact_id.strip())
+                        and {"reference_ids", "reference_indices", "reference_roles"}.isdisjoint(arguments)
+                    )
                     only_saved_references = (
                         action == "image.edit"
+                        and artifact_id == ""
                         and arguments.get("reference_indices") == []
                         and bool(arguments.get("reference_ids"))
                     )
-                    if not only_saved_references:
+                    if not (only_saved_artifact or only_saved_references):
                         from .core_reply_media import prepare_native_input_images
                         await prepare_native_input_images(self, wrapper)
                 if action in ("reality.camera.observe", "content.work.create", "content.work.save_candidate"):
@@ -1060,7 +1130,7 @@ class CoreReplyToolSession:
                     if auto_outcome is not None:
                         return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
-                    offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
+                    offer_generated_images(self, native_tool_name(requested_action), call_id, result.get("artifact_ids", ()))
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -1099,86 +1169,51 @@ class CoreReplyToolSession:
             prefs = effective_settings(self.application.runtime, self.context)
         except Exception:
             prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
-        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
-            return None
-        command = self.state.get("functional_command")
-        if getattr(command, "intent", None) == "manage_native":
-            return None
-        send_fn = self.state.get("_original_send") or getattr(self.event, "send", None)
-        if not callable(send_fn):
-            return None
+        key = (self.turn_id, action, call_id)
+        # Review restrictions on an attempted delivery survive a mid-turn mode change.
+        if key not in self.state.get("_auto_image_deliveries", {}):
+            command = self.state.get("functional_command")
+            if (prefs.get("image_delivery_mode", "auto_send") != "auto_send"
+                    or getattr(command, "intent", None) == "manage_native"):
+                return None
 
         from astrbot.core.message.components import Image as _AstrImage
         from astrbot.core.message.message_event_result import MessageChain
-        from .core_reply import assert_core_reply_connection
         from .core_reply_image_review_gate import enforce_group_image_review_gate
 
-        image_pairs = []
-        chain_parts = []
-        for img in images:
-            b64 = native_image_data(img)
-            comp = _AstrImage.fromBase64(b64)
-            image_pairs.append((comp, img, b64))
-            chain_parts.append(comp)
-        chain = MessageChain(chain=chain_parts)
-
+        data = [native_image_data(image) for image in images]
+        parts = [_AstrImage.fromBase64(item) for item in data]
         gate_outcome = await enforce_group_image_review_gate(
-            self.event,
-            chain,
-            source="auto_send",
+            self.event, MessageChain(chain=parts), source="auto_send",
         )
-        if gate_outcome.blocked_count > 0 and gate_outcome.message is None:
-            result["delivered"] = False
-            result["delivery_mode"] = "auto_send"
-            result["blocked_by_image_review"] = True
-            result["image_review_reason"] = gate_outcome.notice
-            result["status_summary"] = (
-                f"图片已生成，但未通过群聊安全审核（{gate_outcome.notice}），已拦截群聊发送。"
-                "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"
-            )
-            return encode(result)
-
         outbound = gate_outcome.message
-        authorize_delivery = self.state.get("_authorize_delivery")
-        if callable(authorize_delivery):
-            await authorize_delivery()
-        assert_core_reply_connection(self.event)
-
-        if "send_attempts" in self.state:
-            self.state["send_attempts"] += 1
-        try:
-            send_result = await send_fn(outbound)
-        except BaseException:
-            if "send_unknown" in self.state:
-                self.state["send_unknown"] += 1
-            raise
-        if send_result is False:
-            if "send_failed" in self.state:
-                self.state["send_failed"] += 1
-            return None
-        if "send_returns" in self.state:
-            self.state["send_returns"] += 1
-
         allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
-        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
-        result["delivered"] = True
-        result["delivery_mode"] = "auto_send"
-        result["delivered_image_count"] = delivered_count
-        if gate_outcome.blocked_count > 0:
-            result["blocked_image_count"] = gate_outcome.blocked_count
-            result["image_review_reason"] = gate_outcome.notice
-        result["status_summary"] = (
-            f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
-            "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
-        )
-        if prefs.get("inspect_generated_image", False):
-            allowed_contents = [
-                ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
-                for comp, img, b64 in image_pairs
-                if id(comp) in allowed_ids
-            ]
-            if allowed_contents:
-                return CallToolResult(content=[TextContent(type="text", text=encode(result)), *allowed_contents])
+        approved = tuple(i for i, comp in enumerate(parts) if id(comp) in allowed_ids)
+        authorize_delivery = self.state.get("_authorize_delivery")
+        if not callable(authorize_delivery):
+            raise TaskError("host_core_reply_authorize_failed", "automatic image delivery requires authorization")
+        await authorize_delivery()
+        self._assert_current_event()
+
+        # Claim the authorized invocation in one step before yielding to the platform.
+        deliveries = self.state.setdefault("_auto_image_deliveries", {})
+        claim = _AutoImageDelivery(approved, gate_outcome.notice)
+        delivery = deliveries.setdefault(key, claim)
+        if delivery is claim:
+            await delivery.send(self.event, self.state, outbound)
+        result.update(delivery.receipt(len(images)))
+
+        # A new review may restrict a replay, but never expose previously withheld images.
+        visible = [i for i in delivery.approved if i in approved]
+        if len(visible) < len(images):
+            # The native payload also embeds the complete, unfiltered artifact manifest.
+            result.pop("payload", None)
+            artifacts = result.pop("artifact_ids", ())
+            if len(artifacts) == len(images):
+                result["artifact_ids"] = [artifacts[i] for i in visible]
+        if visible and prefs.get("inspect_generated_image", False):
+            return CallToolResult(content=[TextContent(type="text", text=encode(result)),
+                *(ImageContent(type="image", data=data[i], mimeType=images[i].descriptor.mime_type) for i in visible)])
         return encode(result)
 
     def _phone_task(self, action, arguments):
@@ -1333,14 +1368,20 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     names = {tool.name for tool in existing}
     appended = [CoreReplyFunctionTool(session, item) for item in offered
                 if native_tool_name(item.spec.action) not in names]
+    actions = tuple(tool._action for tool in appended)
+    current = getattr(req, "system_prompt", "") or ""
+    instruction = TOOL_INSTRUCTION if POKE_ACTION in actions else _COMMON_TOOL_INSTRUCTION
+    if _COMMON_TOOL_INSTRUCTION in current:
+        # Re-injection can change which tools are mounted. Replace our existing block in place.
+        previous = TOOL_INSTRUCTION if TOOL_INSTRUCTION in current else _COMMON_TOOL_INSTRUCTION
+        req.system_prompt = current.replace(previous, instruction if actions else "", 1)
+    elif actions:
+        req.system_prompt = (current.rstrip() + "\n\n" + instruction).lstrip()
     if appended:
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic
         # serialisers keep insertion order.  Sort here so every provider sees the
         # same declaration order no matter how the host registered its tools.
         req.func_tool = ToolSet(tools=sorted([*existing, *appended], key=lambda tool: tool.name))
-        current = getattr(req, "system_prompt", "") or ""
-        if TOOL_INSTRUCTION not in current:
-            req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
             use_settled = (
                 session._group_pre_gate_configured()
@@ -1380,7 +1421,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         current = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (current.rstrip() + "\n\n" + KB_TOOL_INSTRUCTION).lstrip()
     inject_core_image_prompt(session, req, offered, image_values)
-    return tuple(tool._action for tool in appended)
+    return actions
 
 
 async def inject_core_reply_tools_async(event, req, *, application):

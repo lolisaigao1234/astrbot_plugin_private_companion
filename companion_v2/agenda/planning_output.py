@@ -2,12 +2,14 @@
 
 from datetime import datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, encode
 from companion_v2.execution.sap_json_repair import (
     parse_json_value_tolerant,
     repair_json_text,
 )
+from companion_v2.references.outfit_season import allows_daily_outfit
 from .calendar import event_data
 from .models import Schedule
 from .planning_config import (
@@ -309,7 +311,8 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
         raise TaskError("planning_output_invalid", "planning output exceeds the declared item budget")
     if outfit is not None and isinstance(data.get("outfit_prompt"), str):
         prompt = " ".join(data["outfit_prompt"].split())
-        if prompt:
+        day = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).date().isoformat()
+        if prompt and allows_daily_outfit(day, prompt):
             outfit["prompt"] = prompt[:500]
     if exploration_queries is not None and isinstance(data.get("exploration_queries"), list):
         from companion_v2.proactive.exploration import sanitize_exploration_queries

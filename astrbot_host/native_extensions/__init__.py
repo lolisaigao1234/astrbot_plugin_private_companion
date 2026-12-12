@@ -765,9 +765,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
         persona = await self.persona_guard(context.scope, context.role_binding)
         return persona["prompt"]
 
-    async def generate_outfit_image(self, run, prompt, identity):
+    async def generate_outfit_image(self, run, prompt, identity, *, on_dispatch=None):
         return await self.generate_role_image(
-            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id=DAILY_OUTFIT_CALL_ID)
+            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id=DAILY_OUTFIT_CALL_ID,
+            on_dispatch=on_dispatch)
 
     def outfit_generation_prompt(self, spec, result, content_hash):
         context = spec.context
@@ -908,9 +909,14 @@ class NativeExtensionRegistry(AstrBotToolPort):
             guard()
         if self.content is not None and invocation.descriptor.tool.action in CONTENT_ACTIONS:
             self.content.sources.synchronize()
+        # A daily photo begins its effect at submission, never while reading references or artifacts.
+        outfit_submit = None
+        if role_references_only and invocation.tool_call_id == DAILY_OUTFIT_CALL_ID:
+            outfit_submit, on_dispatch = on_dispatch, None
+
         # Providers receive a copy; mutation cannot alter receipt validation.
         # The synchronous closure expires with this single awaited provider call.
-        async def call(method, document, *, image_references=None):
+        async def call(method, document, *, image_references=None, on_submit=None):
             if not inspect.iscoroutinefunction(method):
                 raise TaskError("native_port_invalid", "native I/O must be cooperative asynchronous code")
             active, guarded = True, False
@@ -936,6 +942,16 @@ class NativeExtensionRegistry(AstrBotToolPort):
                     if self.content is not None and invocation.descriptor.tool.action in CONTENT_ACTIONS else nullcontext())
                 with binding:
                     kwargs = {"before_dispatch": before_dispatch}
+                    if on_submit is not None:
+                        def submit():
+                            try:
+                                before_dispatch()
+                                on_submit()
+                            except TaskError as error:
+                                raise NativeImageError("image_authority_revoked", unconfirmed=False) from error
+
+                        submit.read = before_dispatch
+                        kwargs["before_dispatch"] = submit
                     image_session = None
                     if (action in IMAGE_ACTIONS and self.application is not None
                             and "model_call" in inspect.signature(method).parameters):
@@ -960,7 +976,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 active = False
 
         try:
-            raw, guarded = await call(port.execute, request, image_references=reference_lease)
+            raw, guarded = await call(port.execute, request, image_references=reference_lease, on_submit=outfit_submit)
         except NativeImageError as error:
             if not error.unconfirmed and error.code != "image_authority_revoked":
                 return self._preflight_failure(invocation, error.code)

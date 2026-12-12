@@ -30,6 +30,7 @@ from companion_v2.references.prompt_authoring import (
     author_daily_outfit_prompt,
     author_scene_image_prompt,
     build_deterministic_daily_outfit_tags,
+    build_deterministic_scene_tags,
     compact_visual_persona,
     detect_image_prompt_mode,
     extract_appearance_tags,
@@ -267,6 +268,139 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("行为准则", json.dumps(seen_inputs[0][1], ensure_ascii=False))
         self.assertIn("silver hair", seen_inputs[0][1]["extracted_appearance_tags"])
 
+    async def test_daily_authors_cannot_add_halloween_outside_the_role_local_october(self):
+        for port, output, strategy, fallback in (
+            (_nai_port_stub(), "1girl, solo, full body, HaLLoWeEn, black dress, witch hat", "llm_tag", "fallback_tag"),
+            (_nai_port_stub(), "1girl, solo, full body, a_halloween_hat, black dress", "llm_tag", "fallback_tag"),
+            (_online_natural_port_stub(), "A portrait in a Halloween costume with a black dress and a witch hat.",
+             "llm_natural", "compact_natural"),
+        ):
+            for day, expected in (("2026-10-01", strategy), ("2026-10-31", strategy),
+                                  ("2026-11-01", fallback), ("2026-12-11", fallback)):
+                with self.subTest(day=day, route=strategy, output=output):
+                    seen = []
+
+                    def author(*, user_payload, **kwargs):
+                        seen.append(user_payload.get("material", user_payload).get("date"))
+                        return json.dumps({"prompt": output})
+
+                    result = await author_daily_outfit_prompt(
+                        app=None, port=port, context=None, material={"date": day, "character": {}},
+                        at=datetime(2026, 10, 31, 17, tzinfo=timezone.utc),
+                        fallback_instruction=DAILY_OUTFIT_PROMPT, author_llm=author)
+                    self.assertEqual(result.strategy, expected)
+                    self.assertEqual(seen, [day])
+                    self.assertEqual("halloween" in result.prompt.lower(), expected == strategy)
+
+    async def test_daily_author_input_and_fallback_skip_off_season_clothing_without_editing_the_source(self):
+        material = {
+            "date": "2026-12-11", "outfit_prompt": "Halloween, orange cape",
+            "character": {"hair": "silver hair", "clothing": "萬聖節红色皮夹克"},
+            "wardrobe": {"preferences": "万圣节蓝色风衣",
+                         "suggested_garment": {"name": "black dress", "details": "halloween party"}},
+            "agenda": [{"activity": "读下一小节"}],
+        }
+        original = encode_prompt(material)
+        for port in (_nai_port_stub(), _online_natural_port_stub()):
+            inputs = []
+
+            def unavailable(*, user_payload, **kwargs):
+                inputs.append(encode_prompt(user_payload))
+                return None
+
+            result = await author_daily_outfit_prompt(
+                app=None, port=port, context=None, material=material,
+                fallback_instruction=DAILY_OUTFIT_PROMPT, author_llm=unavailable)
+            with self.subTest(mode=result.mode):
+                self.assertEqual(len(inputs), 1)
+                for text in (*inputs, result.prompt):
+                    self.assertNotRegex(text.lower(), "halloween|万圣|萬聖|orange cape|black dress|trench coat|leather jacket")
+                    self.assertIn("silver hair", text)
+                self.assertIn("读下一小节", inputs[0])
+        self.assertNotIn("halloween", build_deterministic_daily_outfit_tags(material).lower())
+        self.assertEqual(encode_prompt(material), original)
+
+    async def test_explicit_halloween_choice_wins_over_every_other_outfit_in_the_tag_route(self):
+        material = {
+            "date": "2026-11-01", "outfit_prompt": "red jacket",
+            "character": {"clothing": "black skirt", "eyes": "amber eyes"},
+            "wardrobe": {"preferences": "white sweater", "suggested_garment": {
+                "selection_source": "manual", "name": "蓝色风衣", "tags": ["萬聖節", "yellow boots"]}},
+        }
+        seen = []
+
+        def author(*, user_payload, **kwargs):
+            seen.append(user_payload)
+            return json.dumps({"prompt": "1girl, solo, Halloween, blue trench coat, yellow boots, amber eyes"})
+
+        authored = await author_daily_outfit_prompt(app=None, context=None, port=_nai_port_stub(),
+            material=material, fallback_instruction=DAILY_OUTFIT_PROMPT, author_llm=author)
+        self.assertEqual(authored.strategy, "llm_tag")
+        tags = build_deterministic_daily_outfit_tags(material)
+        self.assertIn("halloween", tags.lower())
+        self.assertIn("trench coat", tags)
+        self.assertIn("yellow boots", tags)
+        self.assertIn("amber eyes", tags)
+        self.assertNotIn("outfit_prompt", seen[0])
+        self.assertNotRegex(str(seen) + tags, "red jacket|black skirt|white sweater")
+
+    async def test_a_chinese_holiday_tag_invalidates_the_whole_authored_costume_before_tag_cleanup(self):
+        for ascii_json in (True, False):
+            with self.subTest(escaped=ascii_json):
+                result = await author_daily_outfit_prompt(
+                    app=None, context=None, port=_nai_port_stub(),
+                    material={"date": "2026-12-11", "outfit_prompt": "white sweater"},
+                    fallback_instruction=DAILY_OUTFIT_PROMPT,
+                    author_llm=lambda **kwargs: json.dumps(
+                        {"prompt": "1girl, solo, standing, 万圣节, witch hat, orange cape, black dress"},
+                        ensure_ascii=ascii_json))
+                self.assertEqual(result.strategy, "fallback_tag")
+                self.assertIn("white sweater", result.prompt)
+                self.assertNotIn("orange cape", result.prompt)
+
+    async def test_natural_author_is_checked_before_truncating_a_late_holiday_marker(self):
+        costume = "A character wearing an orange cape. " + "A quiet evening. " * 60 + "萬聖節服裝"
+        result = await author_daily_outfit_prompt(
+            app=None, context=None, port=_online_natural_port_stub(),
+            material={"date": "2026-09-30", "outfit_prompt": "white sweater"},
+            fallback_instruction=DAILY_OUTFIT_PROMPT, author_llm=lambda **kwargs: json.dumps({"prompt": costume}))
+        self.assertEqual(result.strategy, "compact_natural")
+        self.assertIn("white sweater", result.prompt)
+        self.assertNotIn("orange cape", result.prompt)
+
+    async def test_daily_appearance_and_activity_hints_cannot_restore_a_filtered_theme(self):
+        material = {
+            "date": "2026-11-01",
+            "character": {"persona": "<Appearance>silver hair, Halloween costume, green eyes</Appearance>",
+                          "appearance": "萬聖節造型", "clothing": "gothic witch, pumpkin pin"},
+            "agenda": [{"activity": "看万圣节电影"}, {"activity": "去图书馆"}],
+        }
+        for port in (_nai_port_stub(), _online_natural_port_stub()):
+            inputs = []
+
+            def unavailable(*, user_payload, **kwargs):
+                inputs.append(encode_prompt(user_payload))
+                return None
+
+            result = await author_daily_outfit_prompt(
+                app=None, port=port, context=None, material=material,
+                fallback_instruction=DAILY_OUTFIT_PROMPT, author_llm=unavailable)
+            with self.subTest(mode=result.mode):
+                self.assertIn("去图书馆", inputs[0])
+                for text in (inputs[0], result.prompt):
+                    self.assertNotRegex(text.lower(), "halloween|万圣|萬聖")
+                    self.assertIn("silver hair", text)
+                    self.assertIn("gothic witch", text)
+                    self.assertIn("pumpkin pin", text)
+        self.assertEqual(material["agenda"][0]["activity"], "看万圣节电影")
+
+    def test_daily_tag_fallback_tolerates_incomplete_suggested_garment_metadata(self):
+        for tags in (None, [None, "blue boots"], 42):
+            with self.subTest(tags=tags):
+                material = {"date": "2026-12-11", "wardrobe": {
+                    "suggested_garment": {"name": "trench coat", "tags": tags}}}
+                self.assertIn("trench coat", build_deterministic_daily_outfit_tags(material))
+
     async def test_daily_outfit_zero_token_fallback_when_llm_unavailable_or_invalid(self):
         material = _sample_daily_outfit_material()
 
@@ -383,6 +517,33 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             "```json\n{\"prompt\": \"1girl, solo, silver hair, amber eyes, trench coat, rainy day, no text\"}\n```"
         )
         self.assertEqual(valid, "1girl, solo, silver hair, amber eyes, trench coat, rainy day, no text")
+
+    def test_scene_fallback_tags_explicit_homewear_once_for_either_spelling(self):
+        for scene, include_character, expected in (
+            ("换上家居服后自拍", True, 1),
+            ("换上居家服后自拍", True, 1),
+            ("穿着家居服自拍，居家服袖口有花纹", True, 1),
+            ("居家服自拍，米白针织开衫、奶白衬衫和深蓝长裤", True, 1),
+            ("家居服自拍，米白针织开衫、奶白衬衫和深蓝长裤", True, 1),
+            ("居家自拍", True, 0),
+            ("椅子上放着居家服", False, 0),
+        ):
+            tags = build_deterministic_scene_tags(scene, include_character=include_character)
+            self.assertEqual(tags.split(", ").count("cozy loungewear"), expected, scene)
+
+    def test_mixed_scene_tags_keep_explicit_homewear_and_existing_english_tags(self):
+        for clothing in ("家居服", "居家服", "居家服, 家居服", "居家服, cozy loungewear"):
+            with self.subTest(clothing=clothing):
+                scene = "1girl, solo, selfie, " + clothing
+                tags = build_deterministic_scene_tags(scene, include_character=True)
+                self.assertEqual(tags.split(", "), ["1girl", "solo", "selfie", "cozy loungewear"])
+                bounded = build_deterministic_scene_tags(
+                    "1girl, solo, selfie, bedroom, soft lighting, " + clothing,
+                    include_character=True, max_chars=45)
+                self.assertLessEqual(len(bounded), 45)
+                self.assertEqual(bounded.split(", ").count("cozy loungewear"), 1)
+        self.assertEqual(build_deterministic_scene_tags("no humans, chair, indoors, 居家服"),
+                         "no humans, chair, indoors")
 
     async def test_scene_authoring_handles_qzone_life_and_proactive_for_nai_vs_natural(self):
         # 1. NAI backend + Chinese scenery prompt (include_character=False) -> pure English tags with no humans

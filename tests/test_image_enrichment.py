@@ -109,6 +109,38 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.registry.persona_guard.assert_awaited_once_with(self.context.scope, self.context.role_binding)
         self.app.references.prompt_material.assert_called_once()
 
+    async def test_daily_photo_enrichment_cannot_restore_an_off_season_costume(self):
+        self.at = datetime(2026, 10, 31, 16, 1, tzinfo=timezone.utc)  # November in Shanghai.
+        self.invocation.deadline_at = self.at + timedelta(minutes=5)
+        self.invocation.tool_call_id = "daily-outfit"
+        self.weather.execute.return_value = {"state": "unavailable"}
+        witch = {"name": "女巫帽", "tags": ["witch hat"]}
+        holiday = {"name": "披风", "tags": ["halloween_costume"]}
+        self.app.references.prompt_material.return_value = {"wardrobe": {"items": [holiday, witch]}}
+        self.provider.text_chat.return_value = NS(completion_text="穿上萬聖節紫色披风。")
+        await self.enrich()
+        self.assertEqual(self.fields()["available_outfits"]["items"], [witch])
+        self.assertEqual(self.fields()["role_profile"]["hair"], "黑发")
+        self.assertNotIn("紫色披风", self.request["image_prompt"]["positive"])
+        self.assertIn("半身穿红衣", self.request["image_prompt"]["positive"])
+
+    async def test_change_for_this_selfie_does_not_restore_the_daily_outfit_during_enrichment(self):
+        text = "这次换成蓝色睡衣，给我拍一张自拍"
+        self.messages.role_profile_context.capture.return_value["fields"]["clothing"] = "冬季大衣"
+        pajamas = {"id": "night", "name": "蓝色睡衣"}
+        self.app.references.prompt_material.return_value = {
+            "daily_outfit": {"item_id": "day", "name": "羊毛衫"},
+            "wardrobe": {"items": [{"id": "day", "name": "羊毛衫"}, pajamas]},
+        }
+        with module.image_enrichment_context({"native_input": NS(text=text)}, self.context):
+            await self.enrich()
+        fields = self.fields()
+        self.assertEqual(fields["user_request"], text)
+        self.assertEqual(fields["role_profile"]["hair"], "黑发")
+        self.assertNotIn("clothing", fields["role_profile"])
+        self.assertNotIn("current_outfit", fields)
+        self.assertEqual(fields["available_outfits"]["items"], [pajamas])
+
     async def test_prepared_context_does_not_cross_role_scope_and_resets(self):
         with module.image_enrichment_context({"text": "other role secret"}, NS(key="other")):
             await self.enrich()

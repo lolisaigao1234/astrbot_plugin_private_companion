@@ -127,6 +127,7 @@ from .astrbot_host.group_command import receive_group_llm_command
 from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
+from .astrbot_host.wardrobe_command import receive_wardrobe_command
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -1462,11 +1463,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
         if channel == "private" and not forwarded:
-            phone_command = await receive_phone_command(self.staging, event, target=target)
-            if phone_command is not None:
+            for receive in (receive_phone_command, receive_wardrobe_command):
+                command = await receive(self.staging, event, target=target)
+                if command is None:
+                    continue
                 suppress_default_reply(event)
-                if phone_command.failure is not None:
-                    self._record_no_reply(event, phone_command.failure.code, origin_key=origin_key,
+                if command.failure is not None:
+                    self._record_no_reply(event, command.failure.code, origin_key=origin_key,
                                           channel=channel, event_ref=event_ref, stage="command")
                 return
             # 全部重置必须在建批次之前执行并直发回执：窗口重置会取消在途批次。
@@ -2043,8 +2046,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
-            return
+        if not event_has_video(event, include_quoted=include_quoted):
+            if prepared.get("explicit_group_video") or not peek(key_from_context(context)):
+                return
         native = getattr(self.staging, "context", None)
         if native is None:
             return
@@ -2284,12 +2288,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         capture_core_reply_tool_names(event, req)
 
     @staticmethod
-    def _append_core_reply_video_frames(parts, videos, *, start_number=1):
+    def _append_core_reply_video_frames(parts, videos, *, start_number=1, coverage_note=""):
         from astrbot.core.agent.message import ImageURLPart, TextPart
 
         for number, video in enumerate(videos, start_number):
             parts.append(TextPart(text=(
-                f"本轮视频 {number} 已按时间顺序抽取 {len(video.frames)} 帧画面。请根据这些画面回应；"
+                f"本轮视频 {number} 已按时间顺序抽取 {len(video.frames)} 帧画面。{coverage_note}请根据这些画面回应。"
                 "抽帧不等于看完整段视频，音轨未读取，不猜测帧间动作或声音。"
             )).mark_as_temp())
             for frame, descriptor in zip(video.frames, video.descriptor.frames):
@@ -2363,15 +2367,16 @@ class PrivateCompanionV2StagingPlugin(Star):
             )
             if outcome.status == "summary":
                 staged.append(TextPart(text=(
-                    f"<companion_video_native_summary>视频 {number} 的原视频理解转述"
-                    "（模型直接读取整段视频，转述可能有误差；据此回应，不自行补造细节）：\n"
+                    f"<companion_video_native_summary>视频 {number} 的视觉服务转述。{outcome.coverage_note}"
+                    "转述可能有误，请仅据转述回应，不补造细节。\n"
                     f"{outcome.text}\n</companion_video_native_summary>"
                 )).mark_as_temp())
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
                     neutralize_video_placeholder(
                         placeholder_obj.part,
-                        f"[视频内容已由陪伴理解服务完成转述（文件名 {label}），请直接参考下方转述，无需再次读取原文件。]",
+                        f"[视频内容已由陪伴视觉服务转述（文件名 {label}）。{outcome.coverage_note}"
+                        "请参考下方转述，无需再次读取原文件。]",
                     )
                 native_count += 1
                 continue
@@ -2404,7 +2409,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 # Defer appending frame parts and neutralizing placeholders until
                 # after turn frame/byte budget enforcement so evicted frames never
                 # leave misleading "已提取关键帧" placeholders or orphan captions.
-                pending_frame_videos.append((number, decoded_video, placeholder_obj))
+                pending_frame_videos.append((number, decoded_video, placeholder_obj, outcome.coverage_note))
                 continue
 
             reason = outcome.error_reason or "视频无法读取或抽帧。"
@@ -2429,17 +2434,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                     f"[视频 {label} 暂无法读取（{error_reason}），请如实告知对方。]",
                 )
 
-        total_frame_count = sum(len(video.frames) for _num, video, _ph in pending_frame_videos)
+        total_frame_count = sum(len(video.frames) for _num, video, _ph, _note in pending_frame_videos)
         total_frame_bytes = fallback_source_bytes + sum(
             len(frame.content)
-            for _num, video, _ph in pending_frame_videos
+            for _num, video, _ph, _note in pending_frame_videos
             for frame in video.frames
         )
         attached_frame_count = 0
         if pending_frame_videos and (
                 total_frame_bytes > MAX_TURN_BYTES or total_frame_count > MAX_TURN_FRAMES):
             logger.warning("[CompanionV2] 视频抽帧超过本轮预算 event_ref=%s", prepared.get("event_ref"))
-            for number, _video, placeholder_obj in pending_frame_videos:
+            for number, _video, placeholder_obj, _note in pending_frame_videos:
                 staged.append(TextPart(text=(
                     f"<companion_video_notice>视频 {number} 理解降级：视频抽帧超出本轮上下文预算，未附带画面帧。</companion_video_notice>"
                 )).mark_as_temp())
@@ -2450,13 +2455,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                         f"[视频 {label} 抽帧超出本轮预算未能提供画面，切勿猜测或编造视频内容。]",
                     )
         else:
-            for number, video, placeholder_obj in pending_frame_videos:
-                self._append_core_reply_video_frames(staged, (video,), start_number=number)
+            for number, video, placeholder_obj, note in pending_frame_videos:
+                self._append_core_reply_video_frames(staged, (video,), start_number=number, coverage_note=note)
                 if placeholder_obj is not None:
                     label = placeholder_obj.name or f"视频{number}"
                     neutralize_video_placeholder(
                         placeholder_obj.part,
-                        f"[视频 {label} 已由陪伴提取关键帧（共 {len(video.frames)} 帧），请直接参考画面帧。]",
+                        f"[视频 {label} 已由陪伴提取关键帧（共 {len(video.frames)} 帧）。{note}请直接参考画面帧。]",
                     )
             attached_frame_count = total_frame_count
 
@@ -2473,8 +2478,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if scope is None or getattr(getattr(scope, "kind", None), "value", None) != "group":
             return
+        # Consume this speaker's pending clip even when Telegram refused the explicit video.
         locators = take(key_from_context(context))
-        if not locators:
+        if state.get("explicit_group_video") == "missing":
+            from astrbot.core.agent.message import TextPart
+            parts = request.extra_user_content_parts
+            notice = "[视频附件不可用，Telegram 未提供文件位置，本轮未读取该视频。]"
+            if not any(getattr(part, "text", None) == notice for part in parts):
+                parts.append(TextPart(text=notice).mark_as_temp())
+        if not locators or state.get("explicit_group_video"):
             return
         from .astrbot_host.core_reply_perception import extract_video_question, video_request_state
         if video_request_state(request) in ("native_summary", "sampled_frames", "native_and_sampled", "external_summary"):

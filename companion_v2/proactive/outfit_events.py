@@ -24,14 +24,21 @@ class OutfitContactEvents:
 
     @staticmethod
     def _reference(context, photo):
-        identifier = "outfit-source-" + digest([context.key, photo["image_id"], photo["content_hash"]])
+        identity = [context.key, photo["image_id"], photo["content_hash"]]
+        if photo.get("wardrobe_choice"):
+            identity.append(photo["wardrobe_choice"])
+        identifier = "outfit-source-" + digest(identity)
         return SourceRef(identifier, OUTFIT_SOURCE_OWNER, context.scope, VersionRef(identifier, 1),
                          datetime.fromisoformat(photo["created_at"]))
 
     @staticmethod
     def _marker(photo, expires):
-        return {"image_id": photo["image_id"], "content_hash": photo["content_hash"],
-                "purpose": "life", "expires_at": stamp(expires)}
+        marker = {"image_id": photo["image_id"], "content_hash": photo["content_hash"],
+                  "purpose": "life", "expires_at": stamp(expires)}
+        # A backend can return identical bytes for different selections.
+        if photo.get("wardrobe_choice"):
+            marker["wardrobe_choice"] = photo["wardrobe_choice"]
+        return marker
 
     def select(self, context, preferences, at):
         if preferences.reason("life") or not self.contacts.delivery.sender.supports_images:

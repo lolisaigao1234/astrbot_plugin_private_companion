@@ -53,6 +53,7 @@ class CoreReplyGroupPokeTests(NativeOwnerCalls, GroupFixture, unittest.IsolatedA
     async def test_group_poke_resolves_card_and_calls_the_platform_once(self):
         event = self.event_with_platform(text="去摸摸小白金")
         _, request = await self.bind_group(event)
+        self.assertEqual(request.system_prompt.count("interaction.poke"), 1)
         result = await self.call(event, request, "interaction.poke", {"target": "小白金"})
         self.assertEqual(result["state"], "succeeded", result)
         self.assertEqual(self.poke_platform.calls[0], ("get_group_member_list", {"group_id": 300}))
@@ -90,6 +91,27 @@ class CoreReplyPrivatePokeTests(NativeOwnerCalls, MultiFixture, unittest.Isolate
     async def asyncSetUp(self):
         self.poke_platform = PokePlatform()
         self.app = await self.start_host()
+
+    async def test_poke_guidance_tracks_the_tools_on_a_reused_request(self):
+        event = self.event(identifier="poke-profile")
+        prepared, request = await self.bind(event)
+        original = request.system_prompt
+        self.assertEqual(original.count("interaction.poke"), 1)
+
+        memory_only = {**prepared, "private_tool_profile": "custom", "private_tool_groups": ("memory",)}
+        prepare_core_reply_event(event, memory_only,
+            authorize=lambda value: self.controller.authorize_core_reply(event, value))
+        actions = inject_core_reply_tools(event, request, application=self.app)
+        self.assertIn("turn.evidence", actions)
+        self.assertNotIn("interaction.poke", actions)
+        self.assertNotIn("interaction.poke", request.system_prompt)
+
+        prepare_core_reply_event(event, prepared,
+            authorize=lambda value: self.controller.authorize_core_reply(event, value))
+        for _ in range(2):
+            actions = inject_core_reply_tools(event, request, application=self.app)
+            self.assertIn("interaction.poke", actions)
+            self.assertEqual(request.system_prompt, original)
 
     async def test_private_poke_uses_the_current_peer(self):
         event = self.event(identifier="poke-private")

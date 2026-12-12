@@ -18,7 +18,7 @@ from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.conversation.state_context import ConversationStateContext
-from companion_v2.execution.models import TaskContext, TaskError, digest, encode
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
 from companion_v2.foundation.refs import AudienceRef, SourceRef, VersionRef, OperationRef
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.identity_policy.models import AuthorizationTier
@@ -116,6 +116,23 @@ class PlanningOutputTests(unittest.TestCase):
         items, rejected = parse_output(text, self.job())
         self.assertEqual([i[0]["title"] for i in items], ["读下一小节", "散步"])
         self.assertEqual(rejected, ({"index": 1, "code": "invalid_plan_item"},))
+
+    def test_daily_outfit_uses_the_planning_month_without_rejecting_calendar_items(self):
+        for utc, zone, allowed in (
+            ("2026-10-01T02:00:00+00:00", "America/Los_Angeles", False),
+            ("2026-09-30T17:00:00+00:00", "Asia/Shanghai", True),
+            ("2026-11-01T02:00:00+00:00", "America/Los_Angeles", True),
+            ("2026-10-31T17:00:00+00:00", "Asia/Shanghai", False),
+        ):
+            with self.subTest(utc=utc, zone=zone):
+                at = datetime.fromisoformat(utc)
+                job = dict(self.job(), at=at, end=at + timedelta(hours=4))
+                job["settings"]["planning_timezone"] = zone
+                outfit = {}
+                text = json.dumps({"items": [output(at)], "outfit_prompt": "萬聖節女巫裝"})
+                items, rejected = parse_output(text, job, outfit=outfit)
+                self.assertEqual(([item["title"] for item, _ in items], rejected), (["读下一小节"], ()))
+                self.assertEqual(outfit, {"prompt": "萬聖節女巫裝"} if allowed else {})
 
     def test_no_identity_or_unknown_parent_or_naive_time_enters_calendar(self):
         for changes in ({"owner": "forged"}, {"goal_id": "unknown"}, {"parent_id": "unknown"},
@@ -264,6 +281,26 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(planner.today_outfit(context, self.clock.now() + timedelta(days=1)))
         self.configure(manager, planning_outfit_prompt_enabled=False)
         self.assertIsNone(planner.today_outfit(context, self.clock.now()))
+
+    def test_old_role_and_window_outfits_are_checked_on_read_at_local_midnight(self):
+        _, app, context, manager = self.setup_state()
+        self.configure(manager, planning_timezone="Asia/Shanghai", planning_outfit_prompt_enabled=True)
+        before = datetime(2026, 10, 31, 15, 59, tzinfo=timezone.utc)
+        after = before + timedelta(minutes=1)
+        role = "calendar.role-outfit-prompt.v1:" + app.calendar.records.role_key(context)
+        window = "calendar.outfit-prompt.v1:" + context.key
+        for key in (role, window):
+            with self.subTest(key=key):
+                with self.runtime.transaction() as db:
+                    db.execute("INSERT OR REPLACE INTO runtime_metadata(key,value) VALUES (?,?)",
+                        (key, encode(dict(local_date="2026-10-31", planned_at=stamp(before), prompt="Halloween cape"))))
+                with self.runtime.read_only_snapshot():
+                    self.assertEqual(app.calendar_planning.today_outfit(context, before)["prompt"], "Halloween cape")
+                with self.runtime.transaction() as db:
+                    db.execute("UPDATE runtime_metadata SET value=? WHERE key=?",
+                        (encode(dict(local_date="2026-11-01", planned_at=stamp(after), prompt="Halloween cape")), key))
+                with self.runtime.read_only_snapshot():
+                    self.assertIsNone(app.calendar_planning.today_outfit(context, after))
 
     async def test_new_private_input_fences_a_stale_calendar_intervention_before_dispatch(self):
         app, context, _ = await self.ready()

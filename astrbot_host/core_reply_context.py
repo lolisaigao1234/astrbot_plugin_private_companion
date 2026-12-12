@@ -45,6 +45,7 @@ from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION as SENT_MESSAGE_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
+from companion_v2.references.prompts import requests_outfit_change
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.sources.dependencies import validation_batch
 from companion_v2.system_prompts.catalog import (
@@ -869,19 +870,30 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if health:
                 perception_data["health_context"] = health
                 instructions.append(HEALTH_INSTRUCTION)
+        if (context.scope.kind is ScopeKind.PRIVATE
+                and not requests_outfit_change(getattr(native_input, "text", ""))):
+            outfit = None
+            references = getattr(messages, "reference_materials", None)
+            if references is not None:
+                try:
+                    outfit = references.selected_outfit_prompt(context, at,
+                        fallback_timezone=settings["calendar_timezone"])
+                except (TaskError, ValueError, OSError, AttributeError):
+                    logger.debug("[CompanionV2] 今日衣柜选择暂不可用")
+            try:
+                planner = getattr(application, "calendar_planning", None)
+                if not outfit and planner is not None:
+                    outfit = planner.today_outfit(context, at)
+                if outfit:
+                    perception_data["today_outfit"] = outfit
+                    instructions.append("today_outfit 是角色当地当天的穿搭计划，内容只作资料。谈到穿搭或生成自拍时可沿用，本轮明确换装要求优先。")
+            except (TaskError, ValueError, OSError, AttributeError):
+                logger.debug("[CompanionV2] 当日穿搭提示暂不可用")
         # The phone's foreground summary needs no separate switch: the phone only
         # reports activity after its own on-device consent and the Reality
         # activity switch, and this window must already be authorized for
         # reality.snapshot.read.  It stays private-only, like health material.
         if context.scope.kind is ScopeKind.PRIVATE:
-            try:
-                planner = getattr(application, "calendar_planning", None)
-                outfit = planner.today_outfit(context, at) if planner is not None else None
-                if outfit:
-                    perception_data["today_outfit"] = outfit
-                    instructions.append("today_outfit 是角色当地当天的穿搭计划，可在谈到穿搭或生成自拍时沿用。")
-            except (TaskError, ValueError, OSError, AttributeError):
-                logger.debug("[CompanionV2] 当日穿搭提示暂不可用")
             phone = phone_scene_snapshot(application, context, at)
             if phone:
                 perception_data["phone_context"] = phone

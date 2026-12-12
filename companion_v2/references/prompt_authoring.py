@@ -17,7 +17,7 @@ This module provides a shared three-layer authoring pipeline:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
@@ -35,6 +35,8 @@ from companion_v2.conversation.foreground import (
 )
 from companion_v2.execution.models import TaskError, encode_prompt
 from companion_v2.model_gateway.models import ModelEnvelope
+
+from .outfit_season import allows_daily_outfit, has_halloween_marker
 
 try:
     from companion_v2.model_gateway.image_prompt_profile import KIND as PROMPT_AUTHORING_KIND
@@ -246,6 +248,8 @@ _APPEARANCE_LEXICON: tuple[tuple[str, str], ...] = (
     ("高挑", "tall slender"),
 )
 
+_HOMEWEAR = (("家居服", "cozy loungewear"), ("居家服", "cozy loungewear"))
+
 _GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
     # Colors / tones
     ("米白", "cream white"),
@@ -323,7 +327,7 @@ _GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
     ("长裤", "long pants"),
     ("短裤", "shorts"),
     ("背带裤", "overalls"),
-    ("家居服", "cozy loungewear"),
+    *_HOMEWEAR,
     ("睡衣", "pajamas"),
     ("运动服", "sportswear"),
     ("制服", "uniform"),
@@ -1022,6 +1026,7 @@ def normalize_and_validate_tag_prompt(
     min_tags: int = MIN_LLM_TAG_COUNT,
     max_tags: int = MAX_TAG_COUNT,
     max_chars: int = MAX_LLM_TAG_PROMPT_CHARS,
+    accept_text: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Validate and clean an LLM-authored English Danbooru tag string.
 
@@ -1053,6 +1058,9 @@ def normalize_and_validate_tag_prompt(
     text = _LABEL_PREFIX_RE.sub("", text).strip().strip("\"'")
     if not text or _looks_like_raw_json_blob(text):
         return None
+    # Inspect the decoded prompt before the English-only filter discards individual tags.
+    if accept_text is not None and not accept_text(text):
+        return None
 
     raw_parts = _split_tag_candidates(text)
     valid_tags: list[str] = []
@@ -1083,6 +1091,7 @@ def normalize_and_validate_natural_prompt(
     raw_output: str,
     *,
     max_chars: int = MAX_NATURAL_LLM_PROMPT_CHARS,
+    accept_text: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Validate an LLM-authored concise natural-language visual prompt."""
     if not isinstance(raw_output, str) or not raw_output.strip():
@@ -1105,6 +1114,8 @@ def normalize_and_validate_natural_prompt(
     text = _LABEL_PREFIX_RE.sub("", text).strip().strip("\"'")
     text = " ".join(text.split())
     if len(text) < 16 or _looks_like_raw_json_blob(text) or _TAG_META_NOISE_RE.search(text):
+        return None
+    if accept_text is not None and not accept_text(text):
         return None
     if len(text) > max_chars:
         text = text[:max_chars].rsplit(" ", 1)[0].strip() or text[:max_chars].strip()
@@ -1174,6 +1185,58 @@ def _temperature_outfit_fallback(weather: Mapping[str, Any] | None) -> list[str]
     return ["stylish casual daily outfit", "cohesive layered clothing"]
 
 
+def _garment_tags(suggested: Mapping[str, Any]) -> tuple[str, ...]:
+    tags = suggested.get("tags")
+    if isinstance(tags, str):
+        return (tags,)
+    if isinstance(tags, (list, tuple)):
+        return tuple(tag for tag in tags if isinstance(tag, str))
+    return ()
+
+
+def _manual_garment_name(suggested: Any) -> str | None:
+    if isinstance(suggested, Mapping) and suggested.get("selection_source") == "manual":
+        return suggested.get("name")
+    return None
+
+
+def _daily_outfit_material(material: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Keep ineligible clothing out of both the author request and its fallback."""
+    day = material.get("date", "")
+    role = dict(material["character"]) if isinstance(material.get("character"), Mapping) else {}
+    wardrobe = dict(material["wardrobe"]) if isinstance(material.get("wardrobe"), Mapping) else {}
+    result = {**material, "character": role, "wardrobe": wardrobe}
+    # Keep identity cues from a mixed persona without forwarding its holiday outfit.
+    for key, value in tuple(role.items()):
+        if isinstance(value, str) and not allows_daily_outfit(day, value):
+            role.pop(key)
+            if key == "persona":
+                tags = [tag for tag in extract_appearance_tags(value) if allows_daily_outfit(day, tag)]
+                if tags:
+                    role[key] = "<Appearance>" + ", ".join(tags) + "</Appearance>"
+    if isinstance(material.get("agenda"), (list, tuple)):
+        result["agenda"] = [
+            item for item in material["agenda"] if isinstance(item, Mapping)
+            and allows_daily_outfit(day, str(item.get("activity", "")), str(item.get("detail", "")))
+        ]
+    suggested = wardrobe.get("suggested_garment")
+    if isinstance(suggested, Mapping):
+        tags = _garment_tags(suggested)
+        wardrobe["suggested_garment"] = {**suggested, "tags": tags}
+        fields = (str(suggested.get("name") or ""), str(suggested.get("details") or ""), *tags)
+        if _manual_garment_name(suggested):
+            result.pop("outfit_prompt", None)
+            role.pop("clothing", None)
+            wardrobe.pop("preferences", None)
+            return result, has_halloween_marker(*fields)
+        if not allows_daily_outfit(day, *fields):
+            wardrobe.pop("suggested_garment")
+    for source, key in ((result, "outfit_prompt"), (wardrobe, "preferences")):
+        if not allows_daily_outfit(day, str(source.get(key) or "")):
+            source.pop(key)
+    return result, False
+
+
 def build_deterministic_daily_outfit_tags(
     material: Mapping[str, Any],
     *,
@@ -1184,6 +1247,7 @@ def build_deterministic_daily_outfit_tags(
 
     Strictly bounded (<= 600 chars), zero Chinese characters, zero raw JSON.
     """
+    material, _ = _daily_outfit_material(material)
     role = material.get("character") if isinstance(material.get("character"), Mapping) else {}
     persona = str(role.get("persona") or "")
     weather = material.get("weather") if isinstance(material.get("weather"), Mapping) else None
@@ -1204,6 +1268,7 @@ def build_deterministic_daily_outfit_tags(
             val = suggested.get(key)
             if isinstance(val, str) and val.strip():
                 garment_sources.append(val.strip())
+        garment_sources.extend(suggested.get("tags", ()))
     prefs = wardrobe.get("preferences")
     if isinstance(prefs, str) and prefs.strip():
         garment_sources.append(prefs.strip())
@@ -1211,7 +1276,7 @@ def build_deterministic_daily_outfit_tags(
         garment_sources.append(role["clothing"].strip())
     garment_text = " , ".join(garment_sources)
 
-    garment_tags: list[str] = []
+    garment_tags: list[str] = ["halloween"] if has_halloween_marker(garment_text) else []
     for part in _split_tag_candidates(garment_text):
         normalized = part.replace("_", " ").strip()
         if _is_valid_english_tag(normalized):
@@ -1251,16 +1316,24 @@ def build_deterministic_scene_tags(
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
-    # If already clean English tags, preserve directly.
+    homewear = (_translate_lexicon(cleaned, _HOMEWEAR)
+                if include_character and not _looks_like_raw_json_blob(cleaned) else [])
+
+    def bounded(tags):
+        # Keep ordinary tag order, but give explicit clothing priority over a long scene.
+        if homewear and len(", ".join(tags)) > max_chars:
+            tags = [*homewear, *tags]
+        return _join_tags_bounded(tags, max_chars=max_chars)
+
+    # Validation can keep the English tags while dropping an explicit Chinese garment.
     existing = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=max_chars)
     if existing is not None:
         if include_character:
             appearance = extract_appearance_tags(persona, role_profile, max_tags=12)
-            if appearance:
-                existing_lower = existing.casefold()
-                extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
-                if extra:
-                    return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
+            existing_lower = existing.casefold()
+            extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
+            if extra or homewear:
+                return bounded([*extra[:8], *_split_tag_candidates(existing), *homewear])
         return existing
 
     # Extract any valid English fragments + translate Chinese visual/scene/garment/appearance cues.
@@ -1279,7 +1352,7 @@ def build_deterministic_scene_tags(
         subject = _infer_subject_tag(role, appearance_tags)
         tags.extend((subject, "solo"))
         tags.extend(appearance_tags[:12])
-        tags.extend(garment_tags[:6])
+        tags.extend(_dedupe_tags([*homewear, *garment_tags])[:6])
     else:
         still_life_hint = any(k in cleaned for k in ("静物", "木桌", "书桌", "热茶", "热牛奶", "咖啡", "打开的书", "摊开的书"))
         tags.append("no humans")
@@ -1290,7 +1363,7 @@ def build_deterministic_scene_tags(
     if not english_parts and not scene_tags:
         tags.extend(("daily life scene", "warm natural light") if include_character else ("peaceful everyday scenery", "soft natural light"))
     tags.extend(("atmospheric lighting", "detailed background", "clean composition", "no text"))
-    return _join_tags_bounded(tags, max_chars=max_chars)
+    return bounded(tags)
 
 
 def _compact_daily_outfit_material(material: Mapping[str, Any]) -> dict[str, Any]:
@@ -1323,6 +1396,7 @@ _DAILY_OUTFIT_TAG_SYSTEM_PROMPT = (
     "You are an expert NovelAI / Danbooru image prompt author.\n"
     "Convert the provided character appearance, daily outfit/wardrobe, weather, and schedule into "
     "30 to 55 pure, comma-separated English Danbooru tags for ONE cohesive daily outfit portrait.\n"
+    "When suggested_garment has selection_source 'manual', preserve that exact outfit over other clothing cues.\n"
     "Strict rules:\n"
     "1. Return ONLY a JSON object with a single key: {\"prompt\": \"tag1, tag2, ...\"}.\n"
     "2. Inside \"prompt\", output ONLY lowercase English Danbooru tags separated by commas.\n"
@@ -1340,6 +1414,7 @@ _DAILY_OUTFIT_NATURAL_SYSTEM_PROMPT = (
     "Distill the provided character visual details, daily outfit/wardrobe, weather, and agenda into "
     "ONE concise, vivid English visual scene prompt (60-110 words) showing the character in a natural "
     "three-quarter or full-length portrait wearing today's cohesive outfit.\n"
+    "When suggested_garment has selection_source 'manual', preserve that exact outfit over other clothing cues.\n"
     "Strict rules:\n"
     "1. Return ONLY a JSON object with a single key: {\"prompt\": \"...\"}.\n"
     "2. Include ONLY visual details (appearance, clothing colors/fabrics/layers/accessories, pose, "
@@ -1561,6 +1636,7 @@ async def author_daily_outfit_prompt(
 ) -> AuthoredPrompt:
     """Author a backend-appropriate daily outfit prompt with deterministic fallback."""
     observed_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
+    material, manual_halloween = _daily_outfit_material(material)
     operation = "edit" if identity else "generate"
     backend_profile = detect_image_prompt_mode(app=app, port=port, context=context, operation=operation)
     role = material.get("character") if isinstance(material.get("character"), Mapping) else {}
@@ -1568,19 +1644,24 @@ async def author_daily_outfit_prompt(
     appearance_tags = extract_appearance_tags(persona, role)
     compact_material = _compact_daily_outfit_material(material)
 
+    def allowed(text: str) -> bool:
+        return manual_halloween or allows_daily_outfit(compact_material["date"], text)
+
     if backend_profile.is_tag_based:
         llm_payload = {
+            "date": compact_material["date"],
             "has_identity_reference": bool(identity),
             "extracted_appearance_tags": appearance_tags,
             "character_profile": {
                 k: v for k, v in (compact_material.get("character") or {}).items()
                 if k in ("gender", "age", "species", "hair", "eyes", "appearance", "appearance_points", "clothing", "persona")
             },
-            "outfit_prompt": compact_material.get("outfit_prompt", ""),
             "wardrobe": compact_material.get("wardrobe") or {},
             "weather": compact_material.get("weather"),
             "agenda": compact_material.get("agenda") or [],
         }
+        if "outfit_prompt" in compact_material:
+            llm_payload["outfit_prompt"] = compact_material["outfit_prompt"]
         raw = await _invoke_prompt_authoring_llm(
             app=app,
             port=port,
@@ -1592,7 +1673,7 @@ async def author_daily_outfit_prompt(
             author_llm=author_llm,
         )
         if raw:
-            validated = normalize_and_validate_tag_prompt(raw)
+            validated = normalize_and_validate_tag_prompt(raw, accept_text=allowed)
             if validated is not None:
                 return AuthoredPrompt(
                     prompt=validated,
@@ -1631,7 +1712,7 @@ async def author_daily_outfit_prompt(
         author_llm=author_llm,
     )
     if raw:
-        validated = normalize_and_validate_natural_prompt(raw)
+        validated = normalize_and_validate_natural_prompt(raw, accept_text=allowed)
         if validated is not None:
             return AuthoredPrompt(
                 prompt=validated,
@@ -1640,6 +1721,9 @@ async def author_daily_outfit_prompt(
                 strategy="llm_natural",
             )
 
+    # The Image fallback's plan slot names the chosen garment, never the displaced calendar plan.
+    if selected := _manual_garment_name(compact_material["wardrobe"].get("suggested_garment")):
+        compact_material = {**compact_material, "outfit_prompt": selected}
     compact_prompt = fallback_instruction + "\n" + encode_prompt(compact_material)
     return AuthoredPrompt(
         prompt=compact_prompt,

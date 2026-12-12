@@ -46,7 +46,7 @@ def build_compress_cache_key(
     """Build a deterministic disk cache key from source digest and policy knobs."""
     payload = json.dumps(
         {
-            "v": 1,
+            "v": 2,  # v1 could cache planned durations and miss size-limited cutoffs.
             "source_sha256": str(source_sha256),
             "target_bytes": int(target_bytes),
             "max_duration_s": round(float(max_duration_s), 2),

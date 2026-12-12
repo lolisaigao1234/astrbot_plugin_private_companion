@@ -70,21 +70,63 @@ def restore_core_tool_dispatch(event, run_context=None):
 def observe_core_tool_dispatch_begin(event, run_context):
     """Capture authentic call IDs at the SDK dispatch point, before execution."""
     from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection, watch_core_reply_connection
-    if not isinstance(event.get_extra(CORE_REPLY_CONTEXT_EXTRA), dict):
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(core, dict):
         return None
+    admitted = core.get("prepared")
     runner = active_core_runner(event, run_context)
     if runner is None:
         return None
     watch_core_reply_connection(event)
     state = event.get_extra(CORE_TOOL_DISPATCH_EXTRA)
-    if isinstance(state, dict) and state["runner"] is runner and not state["restored"]:
-        return state
+    if isinstance(state, dict) and state.get("restored") is False:
+        if state["runner"] is runner and state["run_context"] is run_context:
+            return state
+        # The previous runner's done hook can no longer find its methods once
+        # this event points at the new dispatch.
+        restore_core_tool_dispatch(event, state["run_context"])
     original_tools, original_step = getattr(runner, "_handle_function_tools", None), getattr(runner, "step", None)
     if not callable(original_tools) or not callable(original_step):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
              "restored": False, "batch_active": False, "silent_pending": False}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
+    original_prepare = getattr(runner, "prepare_tool_result", None)
+    batch_calls = {}
+
+    def observe_cache(image, expected_call=None):
+        from astrbot.core.agent.tool_image_cache import CachedImage
+        if not isinstance(image, CachedImage) or not isinstance(image.file_path, str) or not image.file_path.strip():
+            return
+        call = (image.tool_name, image.tool_call_id)
+        if expected_call is not None and call != expected_call:
+            return
+        if call not in batch_calls.get(asyncio.current_task(), ()):
+            return
+        if (state["restored"] or event.get_extra(CORE_TOOL_DISPATCH_EXTRA) is not state
+                or event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not core or core.get("prepared") is not admitted
+                or active_core_runner(event, run_context) is not runner):
+            return
+        from .core_reply_image_delivery import observe_generated_image_cache
+        from .core_reply_reactions import observe_core_cached_image
+        from .core_reply_external_images import observe_external_cached_image
+        observe_generated_image_cache(event, image)
+        observe_core_cached_image(event, image)
+        observe_external_cached_image(event, image)
+
+    async def prepare_tool_result(*args, **kwargs):
+        # AstrBot 4.30 yields only preview parts. The SDK has the actual cache
+        # records here even when the provider cannot receive images.
+        prepared = await original_prepare(*args, **kwargs)
+        if isinstance(prepared, tuple) and len(prepared) == 2 and isinstance(prepared[1], (list, tuple)):
+            call = (kwargs.get("tool_name"), kwargs.get("tool_call_id"))
+            for image in prepared[1]:
+                try:
+                    observe_cache(image, call)
+                except Exception:
+                    # One unusable record cannot hide later images or fail the SDK call.
+                    continue
+        return prepared
 
     def consume_follow_up():
         # A later tool in this batch can still choose to listen. Do not mark new
@@ -117,12 +159,23 @@ def observe_core_tool_dispatch_begin(event, run_context):
         restore_core_turn_text(event)
         # A binding error leaves the tool unavailable; it must never substitute
         # a model-supplied ID or execute an operation under a guessed identity.
+        owner = asyncio.current_task()
         try:
             if active_core_runner(event, run_context) is runner:
                 from .core_reply_tools import observe_core_tool_calls
                 response = args[1] if len(args) > 1 else kwargs.get("llm_response")
                 begin_core_reply_tool_batch(event, response)
                 observe_core_tool_calls(event, response, run_context)
+                # Match the SDK's dispatch triples. Background preparations can
+                # run on the same runner, so the batch belongs to this task only.
+                batch_calls[owner] = {
+                    (name, call_id) for name, _, call_id in zip(
+                        getattr(response, "tools_call_name", ()) or (),
+                        getattr(response, "tools_call_args", ()) or (),
+                        getattr(response, "tools_call_ids", ()) or (),
+                    )
+                    if isinstance(name, str) and name and isinstance(call_id, str) and call_id
+                }
         except Exception as error:
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
@@ -134,12 +187,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
                     blocks = item.tool_call_result_blocks
                 try:
                     if getattr(item, "kind", None) == "cached_image" and item.cached_image is not None:
-                        from .core_reply_image_delivery import observe_generated_image_cache
-                        from .core_reply_reactions import observe_core_cached_image
-                        observe_generated_image_cache(event, item.cached_image)
-                        observe_core_cached_image(event, item.cached_image)
-                        from .core_reply_external_images import observe_external_cached_image
-                        observe_external_cached_image(event, item.cached_image)
+                        observe_cache(item.cached_image)
                     if (
                         getattr(item, "kind", None) == "tool_call_result_blocks"
                         or getattr(getattr(item, "message_chain", None), "type", None) == "tool_call_result"
@@ -177,6 +225,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
                 resolve()
             raise
         finally:
+            batch_calls.pop(owner, None)
             try:
                 from .core_reply_external_images import clear_active_external_tools
                 clear_active_external_tools(event)
@@ -247,6 +296,8 @@ def observe_core_tool_dispatch_begin(event, run_context):
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
         if callable(original_consume):
             wrappers.append(("_consume_follow_up_notice", consume_follow_up))
+        if callable(original_prepare):
+            wrappers.append(("prepare_tool_result", prepare_tool_result))
         for name, wrapper in wrappers:
             local = getattr(runner, "__dict__", {})
             state["methods"][name] = (name in local, local.get(name), wrapper)

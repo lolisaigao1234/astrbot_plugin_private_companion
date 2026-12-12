@@ -142,6 +142,411 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         with self.assertRaises(TaskError):
             qzone_image(album, other_role, image_ids[0].split(":")[1], 0)
 
+    async def outfit_role(self, *, host=None):
+        from companion_v2.references import configuration, wardrobe
+        from companion_v2.references.management import ReferenceMaterialManagement
+
+        self.grant(self.important, SCOPE, "extension.tool.invoke")
+        app = (host or await self.image_host()).application
+        context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
+                              AudienceRef(SCOPE, (self.important.subject,)))
+        target = app.reference_settings.target(context)
+        self.grant(self.important, target.authorization_scope, "configuration.read")
+        for owner, fields, changes in (
+            (app.reference_settings.owner, configuration.configuration_fields(),
+             {"photo.reference.enabled": True, "photo.reference.daily_outfit_enabled": True}),
+            (wardrobe.WardrobeConfigurationOwner(self.runtime), wardrobe.configuration_fields(),
+             {"wardrobe.enabled": True, "wardrobe.prompt_enabled": True, "wardrobe.prompt_max_items": 1}),
+        ):
+            owner.write(target, fields, changes=changes, reset=(),
+                        expected_revision=owner.read(target, fields).revision, observed_at=NOW)
+        manager = ReferenceMaterialManagement(app)
+        items = []
+        for index, name in enumerate(("红色皮夹克", "蓝色风衣")):
+            item = manager.register_wardrobe_item(self.core, context, at=self.clock.now(),
+                operation_key=f"outfit-choice-item-{index}", name=name, tags=[])
+            items.append(item["item_id"])
+            self.clock.advance(timedelta(seconds=1))
+        return app, context, manager, items
+
+    async def test_selected_outfit_has_a_slot_even_beyond_the_wardrobe_prompt_limit(self):
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        with self.assertRaises(TaskError) as denied:
+            manager.select_daily_outfit(self.important, context, coat, at=self.clock.now())
+        self.assertEqual(denied.exception.code, "core_access_required")
+        choice = manager.select_daily_outfit(self.core, context, coat, at=self.clock.now())
+        with self.runtime.read_only_snapshot():
+            material = app.references.prompt_material(context, local_date=choice["local_date"])
+        self.assertEqual(material["daily_outfit"]["name"], "蓝色风衣")
+        self.assertEqual([item["name"] for item in material["wardrobe"]["items"]], ["蓝色风衣"])
+        self.assertEqual([item.item_id for item in app.references.list_items(context)], [jacket, coat])
+        manager.withdraw_wardrobe_item(self.core, context, coat, at=self.clock.now())
+        replay = manager.register_wardrobe_item(self.core, context, at=self.clock.now(),
+            operation_key="outfit-choice-item-1", name="蓝色风衣", tags=[])
+        self.assertEqual(replay["state"], "withdrawn")
+        self.assertIsNone(app.references.prompt_material(context, local_date=choice["local_date"])["daily_outfit"])
+
+    async def test_conversation_image_material_only_overrides_the_selection_for_the_requested_change(self):
+        host = await self.image_host()
+        app, context, manager, (_, coat) = await self.outfit_role(host=host)
+        app.daily_outfit.next_check = NOW + timedelta(days=1)
+        manager.select_daily_outfit(self.core, context, coat, at=self.clock.now())
+
+        async def describe(_envelope):
+            return answered("好呀。")
+
+        self.model_behavior = describe
+        for event_id, text, expected in (("change", "换上粉色连衣裙，拍一张自拍", False),
+                                         ("normal", "看看今天的穿搭", True)):
+            batch = host.receive(self.event(event_id, text=text)).unwrap()
+            self.assertEqual((await self.done(app, batch, seconds=90))["state"], "complete")
+            self.assertEqual("蓝色风衣" in self.called[-1].original.instruction, expected)
+        self.assertFalse(self.image_backend.calls)
+
+    async def test_selection_keeps_the_exact_item_but_not_its_withdrawn_picture(self):
+        app, context, manager, _ = await self.outfit_role()
+        at = self.clock.now()
+        photo = manager.register_uploaded_reference(self.core, context, at=at, payload=image_bytes("purple"),
+            mime_type="image/png", label="衣物", roles=["outfit"], operation_key="outfit-linked-photo")
+        garment = manager.register_wardrobe_item(self.core, context, at=at, operation_key="same-name-outfit",
+            name="红色皮夹克", tags=[], asset_id=photo["asset_id"])
+        choice = manager.select_daily_outfit(self.core, context, garment["item_id"], at=at)
+        material = app.references.prompt_material(context, local_date=choice["local_date"])
+        self.assertEqual(material["daily_outfit"]["asset_id"], photo["asset_id"])
+        manager.withdraw_reference(self.core, context, photo["asset_id"], at=at)
+        current = app.references.prompt_material(context, local_date=choice["local_date"])
+        self.assertEqual(current["daily_outfit"]["item_id"], garment["item_id"])
+        self.assertIsNone(current["daily_outfit"]["asset_id"])
+        item, = current["wardrobe"]["items"]
+        self.assertEqual(item["id"], garment["item_id"])
+        self.assertIsNone(item["asset_id"])
+
+    async def test_selection_and_photo_follow_the_role_planning_day_across_midnight(self):
+        from astrbot_host.core_reply_context import build_core_reply_prompt
+        from companion_v2.role_work.state.management import StateManagement
+
+        app, context, manager, (_, coat) = await self.outfit_role()
+        state = StateManagement(app, context)
+        config = state.status(self.core).unwrap()
+        state.command(self.core, {"action": "configure", "operation_key": "outfit-choice-zone",
+            "edit_token": config["edit_token"], "role_edit_token": config["role_edit_token"],
+            "changes": {"planning_timezone": "America/Los_Angeles"}}).unwrap()
+        at = self.clock.now()
+        choice = manager.select_daily_outfit(self.core, context, coat, at=at)
+        self.assertEqual(choice["local_date"], "2026-09-20")
+        reply = build_core_reply_prompt(app, context, NS(text="今天穿什么？", event_id="today"), at=at)
+        self.assertEqual(json.loads(reply.perception_context)["today_outfit"]["prompt"], "蓝色风衣")
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        photo = app.daily_outfit.share_photo(context, at)
+        self.assertEqual(photo["local_date"], choice["local_date"])
+        self.assertIn("蓝色风衣", self.image_backend.calls[0][0].prompt)
+        tomorrow = app.references.prompt_material(context, local_date="2026-09-21")
+        self.assertIsNone(tomorrow["daily_outfit"])
+        self.assertNotIn("daily_outfit_photo", tomorrow)
+        self.clock.advance(timedelta(hours=7))
+        self.assertIsNone(app.daily_outfit.share_photo(context, self.clock.now()))
+        with self.assertRaises(TaskError):
+            app.references.read_asset(context, photo["image_id"])
+
+    async def planned_outfit_role(self):
+        from companion_v2.agenda.planning import planning_profile
+        from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.model_gateway.routing import configuration_fields
+        from companion_v2.role_work.state.management import StateManagement
+        from tests.test_calendar_planning import output
+
+        self.profiles += (planning_profile("primary", max_output_tokens=100),)
+        self.registry = FieldRegistry(version="outfit-choice", fields=configuration_fields(self.profiles))
+        app, context, manager, items = await self.outfit_role()
+        state = StateManagement(app, context)
+        config = state.status(self.core).unwrap()
+        state.command(self.core, {"action": "configure", "operation_key": "outfit-choice-plan",
+            "edit_token": config["edit_token"], "role_edit_token": config["role_edit_token"],
+            "changes": {"planning_outfit_prompt_enabled": True}}).unwrap()
+
+        async def plan(_envelope):
+            return answered(json.dumps({"items": [output()], "outfit_prompt": "红色皮夹克"}, ensure_ascii=False))
+
+        self.model_behavior = plan
+        app.daily_outfit.next_check = NOW + timedelta(days=1)
+        app.state_maintenance.bind(context, "合成角色")
+        result = await app.calendar_planning.run(context, "合成角色", mode="daily", slot="manual-day", manual=True)
+        self.assertEqual(result["state"], "succeeded", result)
+        return app, context, manager, items
+
+    async def test_private_reply_prefers_selected_outfit_to_plan_without_offering_image_tools(self):
+        from astrbot_host.core_reply_context import build_core_reply_prompt
+
+        app, context, manager, (_, coat) = await self.planned_outfit_role()
+
+        def today(text="你今天打算穿什么？"):
+            prompt = build_core_reply_prompt(app, context, NS(text=text, event_id="outfit"),
+                                             at=self.clock.now())
+            return json.loads(prompt.perception_context).get("today_outfit")
+
+        self.assertEqual(today()["prompt"], "红色皮夹克")
+        manager.select_daily_outfit(self.core, context, coat, at=self.clock.now())
+        self.assertIsNone(today("先换上粉色睡衣，拍一张自拍"))
+        self.assertEqual(today(), {"local_date": "2026-09-21", "prompt": "蓝色风衣"})
+        self.clock.advance(timedelta(hours=16))
+        self.assertIsNone(today())
+
+    async def test_regenerated_outfit_uses_selected_garment_instead_of_conflicting_agenda(self):
+        app, context, manager, (_, coat) = await self.planned_outfit_role()
+        manager.select_daily_outfit(self.core, context, coat, at=self.clock.now())
+        manager.generate_daily_outfit_photo(self.core, context, at=self.clock.now(),
+                                            operation_key="regenerate-with-coat")
+        await self.until(lambda: not app.daily_outfit.workers)
+        status = manager.daily_outfit_photo(self.core, context, at=self.clock.now())
+        self.assertEqual(status["state"], "succeeded", status)
+        (invocation, _), = self.image_backend.calls
+        self.assertIn('"outfit_prompt":"蓝色风衣"', invocation.prompt)
+        self.assertNotIn("红色皮夹克", invocation.prompt)
+        self.assertIn("读下一小节", invocation.prompt)
+
+    async def test_reselection_rejects_old_photo_references_and_pending_shares_but_preserves_album(self):
+        from companion_v2.proactive.configuration import target_for
+        from tests.proactive_support import ContactFixture
+
+        self.grant(self.important, SCOPE, "proactive.contact")
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        ContactFixture.settings(self, app, {"enabled": True, "life.enabled": True},
+                                target=target_for(context)).unwrap()
+        at = self.clock.now()
+        events = app.contact_schedule.outfit_events
+        preferences = app.proactive.preferences.read(context, observed_at=at).unwrap()
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        (_, _, pending), _ = events.select(context, preferences, at)
+        old_id = pending["image_id"]
+        self.assertEqual(events.validate(context, pending, at)["image_id"], old_id)
+
+        choice = manager.select_daily_outfit(self.core, context, coat, at=at)
+        with self.runtime.read_only_snapshot():
+            material = app.references.prompt_material(context, local_date=choice["local_date"])
+        self.assertNotIn("daily_outfit_photo", material)
+        self.assertNotIn(old_id, [item["id"] for item in material["references"]])
+        with self.assertRaises(TaskError) as stale:
+            app.references.read_asset(context, old_id)
+        self.assertEqual(stale.exception.code, "reference_asset_missing")
+        with self.assertRaises(TaskError) as expired:
+            events.validate(context, pending, at)
+        self.assertEqual(expired.exception.code, "contact_outfit_unavailable")
+        self.assertEqual(events.select(context, preferences, at), (None, False))
+        self.assertEqual(manager.album_image(self.core, context, at=at, image_id=old_id)["image_id"], old_id)
+        self.assertIsNone(app.daily_outfit.prepare_request(context, at=at))
+
+        manager.register_uploaded_reference(self.core, context, at=at, payload=image_bytes("purple"),
+            mime_type="image/png", label="角色身份", roles=["identity"], operation_key="outfit-identity-photo")
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="generate-blue-coat")
+        await self.until(lambda: not app.daily_outfit.workers)
+        fresh = app.references.prompt_material(context, local_date=choice["local_date"])
+        fresh_id = fresh["daily_outfit_photo"]["id"]
+        self.assertNotEqual(fresh_id, old_id)
+        self.assertEqual(app.references.read_asset(context, fresh_id)[1], image_bytes("blue"))
+        original = manager.album_image(self.core, context, at=at, image_id=old_id)
+        self.assertEqual(base64.b64decode(original["data_url"].split(",")[1]), image_bytes("red"))
+        (_, _, current), _ = events.select(context, preferences, at)
+        self.assertEqual(events.validate(context, current, at)["image_id"], fresh_id)
+        manager.select_daily_outfit(self.core, context, jacket, at=at)
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+        self.assertEqual(len(self.image_backend.calls), 2)
+        # Same synthetic clock and identical backend bytes do not renew the coat's pending share.
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="generate-new-jacket")
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], fresh_id)
+        with self.assertRaises(TaskError) as changed:
+            events.validate(context, current, at)
+        self.assertEqual(changed.exception.code, "contact_outfit_changed")
+        (_, _, replacement), _ = events.select(context, preferences, at)
+        self.assertEqual(events.validate(context, replacement, at)["image_id"], fresh_id)
+
+    async def test_selected_photo_is_rechecked_when_wardrobe_access_changes(self):
+        from companion_v2.references import configuration, wardrobe
+
+        app, context, manager, (_, coat) = await self.outfit_role()
+        at = self.clock.now()
+        choice = manager.select_daily_outfit(self.core, context, coat, at=at)
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        photo_id = app.daily_outfit.share_photo(context, at)["image_id"]
+        owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
+        target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
+        for enabled in (False, True):
+            owner.write(target, fields, changes={"wardrobe.prompt_enabled": enabled}, reset=(),
+                        expected_revision=owner.read(target, fields).revision, observed_at=at)
+            material = app.references.prompt_material(context, local_date=choice["local_date"])
+            self.assertEqual("daily_outfit_photo" in material, enabled)
+            self.assertEqual(material["daily_outfit"] is not None, enabled)
+        self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], photo_id)
+        ref, fields = app.reference_settings.owner, configuration.configuration_fields()
+        ref.write(target, fields, changes={"photo.reference.enabled": False}, reset=(),
+                  expected_revision=ref.read(target, fields).revision, observed_at=at)
+        text_only = app.references.prompt_material(context, local_date=choice["local_date"])
+        self.assertEqual(text_only["daily_outfit"]["name"], "蓝色风衣")
+        self.assertNotIn("daily_outfit_photo", text_only)
+        self.assertEqual(text_only["references"], ())
+        with self.assertRaises(TaskError) as disabled:
+            app.references.read_asset(context, photo_id)
+        self.assertEqual(disabled.exception.code, "photo_reference_disabled")
+        ref.write(target, fields, changes={"photo.reference.enabled": True}, reset=(),
+                  expected_revision=ref.read(target, fields).revision, observed_at=at)
+        grant = next(g for g in self.identity.snapshot().grants if g.capability == "configuration.read"
+                     and g.scope == target.authorization_scope)
+        self.identity.revoke_grant(grant.grant_id, expected_revision=self.identity.revision, revoked_at=at)
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+        with self.assertRaises(TaskError):
+            app.references.read_asset(context, photo_id)
+
+    async def test_photos_follow_actual_wardrobe_input_when_prompts_are_toggled(self):
+        from companion_v2.references import wardrobe
+
+        app, context, manager, (_, coat) = await self.outfit_role()
+        at = self.clock.now()
+        owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
+        target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
+
+        def configure(changes):
+            owner.write(target, fields, changes=changes, reset=(),
+                        expected_revision=owner.read(target, fields).revision, observed_at=at)
+
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        generic = app.daily_outfit.share_photo(context, at)
+        configure({"wardrobe.prompt_enabled": False})
+        self.assertEqual(app.daily_outfit.share_photo(context, at), generic)
+        self.assertIn("daily_outfit_photo", app.references.prompt_material(context, local_date=generic["local_date"]))
+
+        configure({"wardrobe.prompt_enabled": True, "wardrobe.tendency": "米白针织开衫"})
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="with-preferences")
+        await self.until(lambda: not app.daily_outfit.workers)
+        old = app.daily_outfit.share_photo(context, at)
+        self.assertIn("米白针织开衫", old["generation_prompt"]["positive"])
+        choice = manager.select_daily_outfit(self.core, context, coat, at=at)
+        configure({"wardrobe.prompt_enabled": False})
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+        self.assertNotIn("daily_outfit_photo", app.references.prompt_material(context, local_date=choice["local_date"]))
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="without-wardrobe")
+        await self.until(lambda: not app.daily_outfit.workers)
+        status = manager.daily_outfit_photo(self.core, context, at=at)
+        self.assertIn("photo", status)
+        self.assertNotIn("米白针织开衫", status["photo"]["generation_prompt"]["positive"])
+        self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], status["photo"]["image_id"])
+        configure({"wardrobe.prompt_enabled": True})
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+
+    async def test_switch_after_identity_fetch_stops_the_outfit_before_paid_dispatch(self):
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.register_uploaded_reference(self.core, context, at=at, payload=image_bytes("purple"),
+            mime_type="image/png", label="角色身份", roles=["identity"], operation_key="outfit-identity-photo")
+        manager.select_daily_outfit(self.core, context, jacket, at=at)
+        execute, prepared = self.image_backend.execute, []
+
+        async def switch_before_dispatch(invocation, references, before_dispatch):
+            task = app.tasks.read(context, invocation.envelope["parent_task_id"]).unwrap()
+            prepared.append((task.effect, [ref.role for ref in references]))
+            manager.select_daily_outfit(self.core, context, coat, at=at)
+            return await execute(invocation, references, before_dispatch)
+
+        self.image_backend.execute = switch_before_dispatch
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertEqual(prepared, [("none", ["identity"])])
+        self.assertFalse(self.image_backend.calls)
+        self.assertEqual(app.daily_outfit.status(context, at=at)["state"], "failed")
+
+    async def test_late_outfit_image_goes_to_album_without_replacing_the_current_choice(self):
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.select_daily_outfit(self.core, context, jacket, at=at)
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        jacket_id = app.daily_outfit.share_photo(context, at)["image_id"]
+
+        async def finish_after_switch(invocation, references, before_dispatch):
+            await before_dispatch()
+            self.image_backend.calls.append((invocation, references))
+            manager.select_daily_outfit(self.core, context, jacket, at=at)
+            return self.image_backend.result_type(images=(image_bytes("blue"),), receipt={"backend": "synthetic"})
+
+        self.image_backend.execute = finish_after_switch
+        manager.select_daily_outfit(self.core, context, coat, at=at)
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="in-flight-blue-coat")
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertIn("蓝色风衣", self.image_backend.calls[-1][0].prompt)
+        self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], jacket_id)
+        album = manager.album(self.core, context, at=at, origin_kind="daily_outfit")
+        self.assertEqual(album["total"], 2)
+        late_id, = (item["image_id"] for item in album["items"] if item["image_id"] != jacket_id)
+        original = manager.album_image(self.core, context, at=at, image_id=late_id)
+        self.assertEqual(base64.b64decode(original["data_url"].split(",")[1]), image_bytes("blue"))
+        self.assertEqual(len(self.image_backend.calls), 2)
+
+    async def test_only_a_selected_halloween_garment_permits_the_authors_off_season_costume(self):
+        from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
+        from companion_v2.model_gateway.routing import configuration_fields
+        from companion_v2.references import wardrobe
+
+        self.profiles += (image_prompt_authoring_profile("primary", max_output_tokens=512),)
+        self.registry = FieldRegistry(version="outfit-season", fields=configuration_fields(self.profiles))
+        app, context, manager, (_, coat) = await self.outfit_role()
+        app.daily_outfit.next_check = NOW + timedelta(days=1)
+        at = self.clock.now()
+        owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
+        target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
+        owner.write(target, fields, changes={"wardrobe.tendency": "白色针织衫"}, reset=(),
+                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        cape = manager.register_wardrobe_item(self.core, context, at=at, operation_key="costume-cape-item",
+                                              name="橙色披风", tags=["萬聖節"])
+        prompts = []
+        costume = "A full-length portrait of the character in a Halloween costume with an orange cape."
+
+        async def author(envelope):
+            prompts.append(json.loads(envelope.original.context.materials[0].payload)["material"])
+            return answered(json.dumps({"prompt": costume}))
+
+        self.model_behavior = author
+        for item in (cape["item_id"], coat):
+            manager.select_daily_outfit(self.core, context, item, at=at)
+            manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="regenerate-" + item)
+            await self.until(lambda: not app.daily_outfit.workers)
+        (first, _), (second, _) = self.image_backend.calls
+        self.assertEqual(first.prompt, costume)
+        self.assertNotIn("Halloween", second.prompt)
+        self.assertIn("蓝色风衣", second.prompt)
+        self.assertEqual(len(prompts), 2)
+        for material in prompts:
+            self.assertNotIn("outfit_prompt", material)
+            self.assertNotIn("白色针织衫", str(material))
+        self.assertIn("萬聖節", str(prompts[0]["wardrobe"]["suggested_garment"]))
+        self.assertIsNone(app.daily_outfit.prepare_request(context, at=at))
+
+    async def test_switch_during_prompt_authoring_stops_the_obsolete_image_before_dispatch(self):
+        from companion_v2.configuration.registry import FieldRegistry
+        from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
+        from companion_v2.model_gateway.routing import configuration_fields
+
+        self.profiles += (image_prompt_authoring_profile("primary", max_output_tokens=512),)
+        self.registry = FieldRegistry(version="outfit-authoring", fields=configuration_fields(self.profiles))
+        app, context, manager, (jacket, coat) = await self.outfit_role()
+        at = self.clock.now()
+        manager.select_daily_outfit(self.core, context, coat, at=at)
+
+        async def author(_envelope):
+            manager.select_daily_outfit(self.core, context, jacket, at=at)
+            return answered('{"prompt":"A portrait in a long blue trench coat, standing in a quiet garden."}')
+
+        self.model_behavior = author
+        app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        self.assertEqual(manager.inventory(self.core, context, at=at)["daily_outfit"]["item_id"], jacket)
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(self.image_backend.calls)
+        self.assertIsNone(app.daily_outfit.prepare_request(context, at=at))
+
     async def test_oversized_outfit_keeps_native_receipt_and_shows_local_failure(self):
         from companion_v2.references.configuration import configuration_fields as reference_fields
 

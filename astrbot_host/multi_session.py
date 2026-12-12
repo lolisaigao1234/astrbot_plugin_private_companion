@@ -211,7 +211,7 @@ class MultiPrivateBridge(NativePrivateBridge):
                                                    for child in part.chain or ())
                    for part in event.message_obj.message)
 
-    async def prepare_telegram_album(self, event, context, *, quotes=()):
+    async def prepare_telegram_album(self, event, context, *, quotes=(), reply_settings=None):
         """Budget direct attachments and embedded quote photos before SDK request collection."""
         import base64
         from astrbot.core.message.components import File, Image, Plain, Record, Reply, Video
@@ -282,6 +282,26 @@ class MultiPrivateBridge(NativePrivateBridge):
                 values = self.file_settings(context.scope, context.role_binding.role) if self.file_settings else {}
                 configured_preferences = understanding_settings(values)
             return configured_preferences
+
+        def quoted_video_enabled():
+            def enabled(settings):
+                return (settings["video_understanding_enabled"] and settings["video_understanding_quoted_enabled"]
+                        and media_scope_enabled(settings, "video_understanding", context.scope))
+
+            if not enabled(preferences()):
+                return False
+            if context.scope.kind is not ScopeKind.GROUP:
+                return True
+            # Group reply overrides use the stable session key, which can differ
+            # from the conversation-specific target used by attachment intake.
+            if reply_settings is None:
+                return False
+            try:
+                return enabled(reply_settings.capture(context, self.now())["settings"])
+            except Exception as error:
+                logger.warning("[CompanionV2] 群聊引用视频设置暂不可读，本轮跳过 error_type=%s",
+                               type(error).__name__)
+                return False
 
         async def prepare_part(position, part, *, image=None):
             nonlocal remaining, file_deadline
@@ -359,12 +379,9 @@ class MultiPrivateBridge(NativePrivateBridge):
                         chain[index] = Plain("[附件不可用]")
                         continue
                     expected_kind = None
-                    if kind is Video or file_is_video(child):
-                        settings = preferences()
-                        if not (settings["video_understanding_enabled"] and settings["video_understanding_quoted_enabled"]
-                                and media_scope_enabled(settings, "video_understanding", context.scope)):
-                            chain[index] = Plain("[引用视频理解未启用，本轮未读取]")
-                            continue
+                    if (kind is Video or file_is_video(child)) and not quoted_video_enabled():
+                        chain[index] = Plain("[引用视频理解未启用，本轮未读取]")
+                        continue
                     chain[index] = await prepare_part(index, child)
             reply.chain = chain
         notes = list(dict.fromkeys(part.text for part in replacements.values() if isinstance(part, Plain)))
@@ -1622,12 +1639,19 @@ class MultiHostSession:
                 self._validate_core_group_admission(group_admission, context, captured)
                 # Preparing attachments adds host notes; only these parts are the member's own.
                 member_parts = tuple(getattr(event.message_obj, "message", ()))
+                explicit_group_video = None
+                if event.platform_meta.name == "telegram" and context.scope.kind is ScopeKind.GROUP:
+                    from .core_reply_video_sources import telegram_group_video_source
+
+                    explicit_group_video = telegram_group_video_source(event.message_obj, captured.quotes)
                 if event.platform_meta.name == "telegram" and (
                     getattr(event.message_obj.raw_message.message, "media_group_id", None)
                     or self.bridge.needs_telegram_media_budget(event)
                     or (context.scope.kind is ScopeKind.PRIVATE and captured.telegram_burst)
                 ):
-                    await self.bridge.prepare_telegram_album(event, context, quotes=captured.quotes)
+                    await self.bridge.prepare_telegram_album(
+                        event, context, quotes=captured.quotes,
+                        reply_settings=getattr(self.application, "reply_settings", None))
                     self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 from companion_v2.conversation.native_turns import begin_inflight_turn
@@ -2084,6 +2108,7 @@ class MultiHostSession:
                     **({"laya_style_decision": presealed_style_decision} if presealed_style_decision is not None else {}),
                     "turn_id": turn_id,
                     "native_input": captured,
+                    **({"explicit_group_video": explicit_group_video} if explicit_group_video else {}),
                     "group_trigger": group_trigger,
                     "native_source_future": source_future,
                     "segmentation_settings": segmentation_settings,

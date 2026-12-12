@@ -12,6 +12,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from companion_v2.conversation.media.output_settings import effective_settings
+from companion_v2.references.daily_outfit import outfit_local_date
+from companion_v2.references.outfit_season import allows_daily_outfit, has_halloween_marker
+from companion_v2.references.prompts import requests_outfit_change, wardrobe_for_change
+from .image_native.types import DAILY_OUTFIT_CALL_ID
 from .usage import TokenUsageTracker, tracked_text_chat
 
 _TURN = ContextVar("image_enrichment_turn", default=None)
@@ -92,6 +96,24 @@ def _check(guard, reference_lease):
         reference_lease.recheck()
 
 
+def _garment_fields(item):
+    if not isinstance(item, dict):
+        return ()
+    return (item.get("name") or "", item.get("description") or "", *(item.get("tags") or ()))
+
+
+def _seasonal_wardrobe(wardrobe, day):
+    if not isinstance(wardrobe, dict):
+        return wardrobe
+    available = dict(wardrobe)
+    available["items"] = tuple(item for item in wardrobe.get("items", ())
+                               if allows_daily_outfit(day, *_garment_fields(item)))
+    for key in ("tendency", "image_prompt"):
+        if not allows_daily_outfit(day, wardrobe.get(key) or ""):
+            available.pop(key)
+    return available
+
+
 async def collect_fields(registry, invocation, request, session, *, guard):
     """Read current authorized role owners rather than stale prepared background."""
     context, at = invocation.context, registry.now()
@@ -137,17 +159,31 @@ async def collect_fields(registry, invocation, request, session, *, guard):
             fields["current_state"] = {key: values[key] for key in (
                 "location", "mood", "energy", "busy", "presence", "sleep", "environment_feeling", "outfit") if values.get(key) is not None}
         guard()
+    changing = prepared and requests_outfit_change(original)
+    if changing:
+        fields.get("role_profile", {}).pop("clothing", None)
+        fields.get("current_state", {}).pop("outfit", None)
     references = getattr(registry.application, "references", None)
-    if references is not None:
-        from zoneinfo import ZoneInfo
+    automatic = bool(prepared) or invocation.tool_call_id == DAILY_OUTFIT_CALL_ID
+    if references is not None or automatic:
         name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
         settings = getattr(registry.application, "perception_settings", None)
         if settings is not None:
             name = settings.capture(context, at)["settings"].get("calendar_timezone") or name
         guard()
-        material = references.prompt_material(context, local_date=at.astimezone(ZoneInfo(name)).date().isoformat())
-        fields["current_outfit"] = material.get("daily_outfit")
-        fields["available_outfits"] = material.get("wardrobe")
+        local_date = outfit_local_date(getattr(registry.application, "daily_outfit", None), context, at,
+                                       fallback_timezone=name)
+        material = references.prompt_material(context, local_date=local_date) if references is not None else {}
+        wardrobe = wardrobe_for_change(material) if changing else material.get("wardrobe")
+        if not changing and references is not None:
+            fields["current_outfit"] = material.get("daily_outfit")
+        # Rotation already excludes out-of-season choices. A remaining holiday selection is
+        # manual or predates the rotation marker, and has the same priority as an explicit request.
+        if automatic and not has_halloween_marker(original, *_garment_fields(fields.get("current_outfit"))):
+            session.outfit_date = local_date
+            wardrobe = _seasonal_wardrobe(wardrobe, local_date)
+        if wardrobe or (not changing and references is not None):
+            fields["available_outfits"] = wardrobe
         guard()
     return fields
 
@@ -167,7 +203,7 @@ def _truncated(response):
 async def _compute(registry, invocation, request, reference_lease, preferences, guard, result):
     from ..core_reply_image_prompt import prepare_image_scene_context
     session = SimpleNamespace(application=registry.application, context=invocation.context,
-                              state={}, assert_current=guard)
+                              state={}, assert_current=guard, outfit_date=None)
     result["state"] = session.state
     check = lambda: _check(guard, reference_lease)
     check()
@@ -217,6 +253,8 @@ async def _compute(registry, invocation, request, reference_lease, preferences, 
     value = response if isinstance(response, str) else getattr(response, "completion_text", "")
     if not _truncated(response) and isinstance(value, str) and 0 < len(value.strip()) <= 12000:
         details = value.strip()
+        if session.outfit_date and not allows_daily_outfit(session.outfit_date, details):
+            return result
         result["details"] = "" if details.rstrip("。.") == "无需补充" else details
     return result
 

@@ -1,5 +1,6 @@
 """Native core tools use the real optional Image owner and original attachments."""
 
+import asyncio
 import base64
 from dataclasses import replace
 import hashlib
@@ -10,7 +11,7 @@ import re
 import sqlite3
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tests import test_astrbot_staging_host as _host_import
 from astrbot.core.agent.message import Message, ToolCall
@@ -18,7 +19,7 @@ from astrbot.core.message.components import Image
 from mcp.types import CallToolResult
 from PIL import Image as PILImage
 
-from astrbot_host.core_reply import prepare_core_reply_event
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, adopt_core_reply_event, prepare_core_reply_event
 from astrbot_host.core_reply_tools import close_core_reply_tools, inject_core_reply_tools, native_tool_name
 from companion_v2.adapters.astrbot.native import NativeConversationInput
 from companion_v2.capabilities.models import CapabilityAuthorizationState
@@ -82,7 +83,8 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.context = TaskContext(self.important, require(self.identity.resolve_role(SCOPE, observed_at=NOW)),
                                    AudienceRef(SCOPE, (self.important.subject,)))
 
-    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图"):
+    def prepare(self, event_id="native-image", images=(), *, event=None, text="请帮我画图", route=None,
+                on_delivery=None):
         event = event if event is not None else FakeEvent()
         parts = []
         for data in images:
@@ -92,12 +94,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         else:
             event.message_obj.message = parts
         original = NativeConversationInput(event_id, self.context.actor.principal,
-            ConversationRoute(SCOPE, user=self.context.actor.subject), self.context.audience,
+            route or ConversationRoute(SCOPE, user=self.context.actor.subject), self.context.audience,
             text, self.clock.now(), self.context.role_binding.role, "原人格")
         prepared = {"context": self.context, "event_id": event_id, "native_input": original}
         async def authorize(value):
             return self.app.tasks.check_context_access(value["context"], action="conversation.reply", observed_at=self.clock.now())
-        prepare_core_reply_event(event, prepared, authorize=authorize)
+        prepare_core_reply_event(event, prepared, authorize=authorize, on_delivery=on_delivery)
         request = NS(func_tool=None, system_prompt="原人格")
         inject_core_reply_tools(event, request, application=self.app)
         return event, request
@@ -130,6 +132,177 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         owner.write(target, fields, changes=changes, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
 
+    def telegram_images(self, *, side_effect=None, on_delivery=None):
+        from tests.test_telegram_platform import TelegramPlatform, telegram_event
+        metrics = patch("astrbot.core.utils.metrics.Metric.upload", new=AsyncMock())
+        metrics.start()
+        self.addCleanup(metrics.stop)
+        platform = TelegramPlatform()
+        platform.client.send_chat_action = AsyncMock()
+        platform.client.send_photo = AsyncMock(side_effect=side_effect, return_value=None)
+        event, request = self.prepare(event=telegram_event(platform), on_delivery=on_delivery)
+        return event, request, platform.client.send_photo
+
+    async def test_auto_send_replays_one_telegram_delivery_per_image_call(self):
+        event, request, send_photo = self.telegram_images()
+        args = {"prompt": "红色"}
+        first = await self.call(event, request, "image.generate", args, "same-call")
+        replay = await self.call(event, request, "image.generate", args, "same-call")
+        self.assertEqual(len(self.image_backend.calls), 1)
+        send_photo.assert_awaited_once()
+        self.assertEqual(json.loads(replay), json.loads(first))
+        self.assertTrue(json.loads(first)["delivered"])
+        await self.call(event, request, "image.generate", args, "another-call")
+        self.assertEqual(send_photo.await_count, 2)
+
+    async def test_auto_send_replay_while_telegram_is_pending_does_not_resend(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def send(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+
+        event, request, send_photo = self.telegram_images(side_effect=send)
+        call = (event, request, "image.generate", {"prompt": "阳光下的红苹果"}, "pending")
+        first = asyncio.create_task(self.call(*call))
+        try:
+            await asyncio.wait_for(entered.wait(), self.wait_seconds)
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            self.assertTrue(adopt_core_reply_event(event, owner=object(), prepared=dict(core["prepared"]),
+                                                   authorize=core["authorize"], application=self.app))
+            inject_core_reply_tools(event, request, application=self.app)
+            pending = json.loads(await asyncio.wait_for(self.call(*call), self.wait_seconds))
+            send_photo.assert_awaited_once()
+            self.assertEqual((pending.get("delivery_state"), pending.get("delivered")), ("pending", False), pending)
+        finally:
+            release.set()
+            delivered = json.loads(await first)
+        self.assertTrue(delivered["delivered"])
+        self.assertEqual(json.loads(await self.call(*call)), delivered)
+        send_photo.assert_awaited_once()
+
+    async def test_auto_send_timeout_keeps_generation_and_preview_without_replay(self):
+        from telegram.error import TimedOut
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".inspect_generated_image": True})
+        event, request, send_photo = self.telegram_images(side_effect=[TimedOut("synthetic-secret"), None])
+        call = (event, request, "image.generate", {"prompt": "红色"}, "timeout")
+        first = await self.call(*call)
+        replay = await self.call(*call)
+        result = self.result(first, "red")
+        self.assertEqual(replay.content, first.content)
+        self.assertNotIn("synthetic-secret", first.content[0].text)
+        self.assertTrue(result["receipt_ref"])
+        self.assertEqual((result["delivery_state"], result["delivered"], result["delivered_image_count"]),
+                         ("unknown", False, 0))
+        send_photo.assert_awaited_once()
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertEqual((core["send_attempts"], core["send_returns"], core["send_unknown"]), (1, 0, 1))
+
+    async def test_telegram_rejects_a_single_photo_without_an_unknown_send_or_retry(self):
+        from telegram.error import Forbidden
+        event, request, send = self.telegram_images(side_effect=Forbidden("synthetic-secret"))
+        call = (event, request, "image.generate", {"prompt": "红色"}, "refusal")
+        receipt = await self.call(*call)
+        self.assertEqual(await self.call(*call), receipt)
+        self.assertNotIn("synthetic-secret", receipt)
+        self.assertEqual(json.loads(receipt)["delivery_state"], "failed")
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
+        send.assert_awaited_once()
+
+    async def test_auto_send_cancellation_propagates_and_guards_the_turn(self):
+        stages = []
+        event, request, send_photo = self.telegram_images(side_effect=[asyncio.CancelledError(), None],
+                                                          on_delivery=stages.append)
+        args = (event, request, "image.generate", {"prompt": "红色"})
+        with self.assertRaises(asyncio.CancelledError):
+            await self.call(*args, "cancelled")
+        replay = json.loads(await self.call(*args, "cancelled"))
+        self.assertEqual(replay["delivery_state"], "unknown")
+        other = json.loads(await self.call(*args, "other"))
+        send_photo.assert_awaited_once()
+        self.assertEqual(stages, ["started", "unknown", "finished"])
+        self.assertEqual((other["state"], other["delivery_state"]), ("succeeded", "not_sent"))
+
+    def group_route(self):
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.identity_policy.group_audience import group_audience
+        scope = replace(SCOPE, kind=ScopeKind.GROUP, native_scope_id="group", session_id="group")
+        route = ConversationRoute(scope, group_id=scope.native_scope_id)
+        self.personas.register_route(route, observed_at=NOW)
+        for action in ("text", "conversation.reply"):
+            self.grant(self.important, scope, action)
+        self.context = TaskContext(self.important, require(self.identity.resolve_role(scope, observed_at=NOW)),
+                                   group_audience(scope, self.important.subject))
+        return route
+
+    async def test_auto_send_tracks_only_the_first_group_wire_attempt(self):
+        from astrbot_host.core_reply_tracking import prepare_core_reply_tracking, mark_core_reply_inflight
+        route = self.group_route()
+        admission = self.app.tools.group_participation.admission
+        stages = []
+
+        async def send(message):
+            stages.append("wire")
+            return {"message_id": "group-photo"}
+
+        event = FakeEvent()
+        event.send = send
+        event, request = self.prepare(event=event, route=route, on_delivery=stages.append)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepare_core_reply_tracking(event, core["prepared"], admission=admission, now=self.clock.now)
+        mark_core_reply_inflight(event)
+        call = (event, request, "image.generate", {"prompt": "阳光下的红苹果"}, "photo")
+        first = await self.call(*call)
+        self.assertEqual(await self.call(*call), first)
+        self.assertEqual(stages, ["started", "wire", "returned", "finished"])
+        saved = admission.recorded_core_reply(self.context, core["prepared"]["event_id"])
+        self.assertEqual((saved["send_attempts"], saved["send_returns"], saved["platform_ids"]),
+                         (1, 1, ["group-photo"]))
+
+    async def test_auto_send_refusal_never_offers_group_blocked_images(self):
+        route = self.group_route()
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".inspect_generated_image": True})
+
+        async def generate(invocation, references, before_dispatch):
+            await before_dispatch()
+            return self.image_backend.result_type(images=(image_bytes("blue"), image_bytes("red")))
+
+        self.image_backend.execute = generate
+        event = FakeEvent()
+        event.send = send = AsyncMock(return_value=False)
+        event, request = self.prepare(event=event, route=route)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["_group_image_review_settings"] = {"enable_group_nsfw_private_fallback": True,
+                                                "group_nsfw_image_review_max_images": 2}
+        core["_group_image_review_classifier"] = AsyncMock(side_effect=[
+            {"label": "disallowed", "confidence": 0.99}, {"label": "safe", "confidence": 0.99}])
+        call = (event, request, "image.generate", {"prompt": "合成图片"}, "group-images")
+        first = await self.call(*call)
+        core["_group_image_review_settings"]["group_nsfw_image_review_max_images"] = 1
+        restricted = json.loads(await self.call(*call))
+        self.assertEqual(restricted["artifact_ids"], [])
+        self.assertNotIn("payload", restricted)
+        # A replay must not expand the set originally allowed for this attempt.
+        core["_group_image_review_settings"] = {"enable_group_nsfw_private_fallback": False}
+        replay = await self.call(*call)
+        result = self.result(first, "red")
+        self.assertEqual(len(first.content), 2)
+        self.assertEqual(first.content, replay.content)
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
+        self.assertEqual(first.content, (await self.call(*call)).content)
+        self.assertNotIn(hashlib.sha256(image_bytes("blue")).hexdigest(), first.content[0].text)
+        self.assertEqual(len(result["artifact_ids"]), 1)
+        self.assertEqual((result["delivery_state"], result["image_count"], result["blocked_image_count"],
+                          result["delivered_image_count"]), ("failed", 2, 1, 0))
+        send.assert_awaited_once()
+        self.assertEqual(len(send.await_args.args[0].chain), 1)
+        self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
+
     async def test_native_daily_quota_counts_attempts_and_replays_without_a_second_charge(self):
         gate = self.app.messages.image_quota
         scope = gate._classify_context(self.context)
@@ -151,20 +324,40 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_generates_caches_and_sends_the_actual_image_once(self):
         await self.exercise_native_image_delivery("returned")
 
+    async def test_real_sdk_loop_sends_the_cached_image_without_a_model_preview(self):
+        await self.exercise_native_image_delivery("returned", vision=False)
+
+    async def test_real_sdk_loop_tracks_a_generation_resolved_as_an_identity_edit(self):
+        identity = self.register_base_identity()
+        await self.exercise_native_image_delivery("returned", vision=False, generated_color="blue")
+        (invocation, references), = self.image_backend.calls
+        self.assertEqual(invocation.operation, "edit")
+        self.assertEqual([(ref.role, ref.data) for ref in references], [("identity", identity)])
+
     async def test_real_sdk_loop_reports_missing_image_send(self):
         await self.exercise_native_image_delivery("not_sent")
 
     async def test_real_sdk_loop_reports_unknown_image_send_without_replay(self):
         await self.exercise_native_image_delivery("unknown")
 
-    async def exercise_native_image_delivery(self, outcome):
+    async def test_real_sdk_loop_reports_unavailable_platform_as_failed(self):
+        await self.exercise_native_image_delivery("failed")
+
+    async def test_real_sdk_loop_reports_a_telegram_refusal_as_failed(self):
+        await self.exercise_native_image_delivery("refused")
+
+    async def exercise_native_image_delivery(self, outcome, *, vision=True, generated_color="red"):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import ToolSet
         from astrbot.core.astr_agent_context import AstrAgentContext
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+        try:
+            from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+        except ModuleNotFoundError as error:
+            if error.name != "astrbot.core.astr_agent_runtime":
+                raise
+            from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
         from astrbot.core.provider.entities import LLMResponse, ProviderRequest
         from astrbot.core.star.context import Context
         from astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
@@ -172,18 +365,27 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
         from tests.test_core_reply_pipeline import PipelineEvent
 
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
         editing = outcome == "not_sent"
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
         images = (image_bytes("red"),) if editing else ()
-        event, original = self.prepare("native-image-loop", images, event=PipelineEvent(), text=prompt)
+        if outcome == "refused":
+            from telegram.error import Forbidden
+            from tests.test_telegram_platform import TelegramPlatform, telegram_event
+            event = telegram_event(TelegramPlatform(), text=prompt)
+            failure = Forbidden("synthetic-secret")
+        else:
+            event = PipelineEvent()
+            failure = TimeoutError if outcome == "unknown" else None
+        event, original = self.prepare("native-image-loop", images, event=event, text=prompt)
         request = ProviderRequest(prompt=prompt, system_prompt=original.system_prompt,
             func_tool=ToolSet(tools=[*original.func_tool.tools, SendMessageToUserTool()]))
         inject_core_reply_send_tool(event, request)
         host = Context.__new__(Context)
-        platform = NS(meta=lambda: NS(id="qq-main"),
-                      send_by_session=AsyncMock(side_effect=TimeoutError if outcome == "unknown" else None))
-        host.platform_manager = NS(platform_insts=[platform])
+        platform = NS(meta=lambda: event.platform_meta, send_by_session=AsyncMock(side_effect=failure))
+        host.platform_manager = NS(platform_insts=[] if outcome == "failed" else [platform])
         host.astrbot_config_mgr = NS(get_conf=lambda _: {})
         wrapper = ContextWrapper(context=AstrAgentContext(context=host, event=event))
         cached, requests = [], []
@@ -195,11 +397,17 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                     tools_call_name=[native_tool_name(action)],
                     tools_call_args=[{"prompt": "蓝色" if editing else "selfie，在书桌边穿着家居服"}])
             if len(requests) == 2:
-                results = "\n".join(message.content for message in wrapper.messages
-                                    if message.role == "tool" and isinstance(message.content, str))
+                contexts = arguments["contexts"]
+                if not vision:
+                    self.assertFalse(any(part.get("type") == "image_url"
+                                         for message in contexts if isinstance(message.get("content"), list)
+                                         for part in message["content"]))
+                # Only the synthetic model reads the SDK's tool message to choose its send argument.
+                results = "\n".join(message["content"] for message in contexts
+                                    if message["role"] == "tool" and isinstance(message.get("content"), str))
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
                 cached.append(Path(path))
-                self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else "red"))
+                self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else generated_color))
                 if outcome == "not_sent":
                     return LLMResponse(role="assistant", completion_text="给你看看。")
                 return LLMResponse(role="assistant", completion_text="", tools_call_ids=["selfie-send"],
@@ -215,12 +423,18 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                 await complete_generated_image_delivery(event, response, runner=runner)
                 restore_core_tool_dispatch(event, run_context)
 
-        provider = NS(provider_config={"id": "synthetic-image-model", "modalities": ["text", "image"]},
+        modalities = ["text", "tool_use", "image"] if vision else ["text", "tool_use"]
+        provider = NS(provider_config={"id": "synthetic-image-model", "modalities": modalities},
                       get_model=lambda: "synthetic", text_chat=text_chat)
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks())
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        if hasattr(wrapper.context, "_runtime"):
+            turn = NS(session=NS(_runner=runner))
+            wrapper.context._runtime = NS(active_turn=lambda umo: turn if umo == event.unified_msg_origin else None)
+        else:
+            from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+            _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
+            self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         self.addCleanup(restore_core_tool_dispatch, event)
         for _ in range(3):
             if runner.done():
@@ -230,21 +444,28 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(len(self.image_backend.calls), 1)
         self.assertEqual(len(cached), 1)
         final_text = runner.get_final_llm_resp().completion_text
-        if outcome == "not_sent":
+        if outcome in {"not_sent", "failed"}:
             platform.send_by_session.assert_not_awaited()
-            self.assertEqual(final_text, "给你看看。\n\n图片已生成，但这轮没有发送。")
+            self.assertEqual(final_text, "给你看看。\n\n图片已生成，但平台发送失败。" if outcome == "failed"
+                             else "给你看看。\n\n图片已生成，但这轮没有发送。")
             self.assert_no_reply_work(event)
             return
         platform.send_by_session.assert_awaited_once()
-        expected_text = ("给你看看。\n\n图片已生成，发送结果暂时无法确认。"
-                         if outcome == "unknown" else "给你看看。")
+        expected_text = "给你看看。" + {
+            "unknown": "\n\n图片已生成，发送结果暂时无法确认。",
+            "refused": "\n\n图片已生成，但平台发送失败。",
+        }.get(outcome, "")
         self.assertEqual(final_text, expected_text)
         target, message = platform.send_by_session.call_args.args
         self.assertEqual(str(target), event.unified_msg_origin)
         self.assertEqual(message.get_plain_text(), "")
         self.assertEqual([type(part) for part in message.chain], [Image])
-        self.assertEqual(len([part for part in message.chain if isinstance(part, Image)]), 1)
-        self.assert_no_reply_work(event)
+        self.assertEqual(message.chain[0].path, str(cached[0].resolve()))
+        if outcome == "refused":
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            self.assertEqual((core["send_attempts"], core["send_failed"], core["send_unknown"]), (1, 1, 0))
+        else:
+            self.assert_no_reply_work(event)
 
     async def test_native_image_request_switch_is_consumed_before_provider_dispatch(self):
         event, request = self.prepare("native-images-off")
@@ -670,7 +891,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)
 
-    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+    def register_base_identity(self):
         from companion_v2.references.usage import default_usage
         config = ReferenceConfigurationOwner(self.runtime)
         config.write(reference_target(self.context), reference_fields(),
@@ -687,6 +908,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         repository.update_registration(owner, asset.asset_id, label="基础图",
             roles=(ReferenceRole.IDENTITY,), expected_revision=asset.revision,
             updated_at=self.clock.now(), usage={**default_usage(), "base_identity": True})
+        return payload
+
+    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+        payload = self.register_base_identity()
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
         event, request = self.prepare("native-base-default", text="来张角色自拍")
         received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
         self.assertIsInstance(received, CallToolResult, received)

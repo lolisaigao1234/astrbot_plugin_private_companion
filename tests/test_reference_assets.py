@@ -447,6 +447,71 @@ class ReferenceGateTests(ReferenceAssetServiceTests):
         self.options.options["enabled"] = False
         self.assertEqual(self.gated.recent_outfit_items(self.context), ())
 
+    def test_only_october_rotates_explicit_halloween_garments_even_when_other_choices_run_out(self):
+        service = self.gated
+        service.wardrobe = WardrobeSettingsStub(enabled=True, prompt_enabled=True)
+        service.register_item(self.context, item_id="cape", name="万圣节披风").unwrap()
+        service.register_item(self.context, item_id="dress", name="禮服", description="萬聖派對").unwrap()
+        service.register_item(self.context, item_id="hat", name="礼帽", tags=("HaLLoWeEn",)).unwrap()
+        inventory = service.list_items(self.context)
+        with self.runtime.read_only_snapshot():
+            self.assertEqual(service.recent_outfit_items(self.context), ())  # The fixture clock is in September.
+        for day in ("2026-10-01", "2026-10-31"):
+            self.assertIn(service.prepare_daily_outfit(self.context, local_date=day), inventory)
+        for day in ("2026-09-30", "2026-11-01", "2026-12-11"):
+            with self.subTest(day=day):
+                self.assertIsNone(service.prepare_daily_outfit(self.context, local_date=day))
+        self.assertEqual(service.list_items(self.context), inventory)
+        witch = service.register_item(self.context, item_id="regular", name="女巫帽与魔女裙",
+            description="gothic witch, pumpkin, Halloweentown").unwrap()
+        for day in ("2026-12-11", "2026-12-12"):
+            self.assertEqual(service.prepare_daily_outfit(self.context, local_date=day), witch)
+
+    def test_rotating_a_restricted_pool_only_replaces_automatic_choices(self):
+        repository = self.gated.assets
+        day = "2026-12-11"
+        at = self.tasks.now()
+        coat = self.gated.register_item(self.context, item_id="coat", name="风衣").unwrap()
+        scarf = self.gated.register_item(self.context, item_id="scarf", name="围巾").unwrap()
+        cape = self.gated.register_item(self.context, item_id="cape", name="万圣披风").unwrap()
+
+        def rotate(*items):
+            return repository.choose_daily_item(self.owner, day, rotation_days=14,
+                                                candidates=items, created_at=at)
+
+        self.assertEqual(rotate(coat), coat)
+        self.assertEqual(rotate(scarf), scarf)
+        repository.select_daily_item(self.owner, day, cape.item_id, created_at=at)
+        self.assertEqual(rotate(coat), cape)
+        self.assertEqual(rotate(cape), cape)
+        with self.runtime.read_only_snapshot():
+            self.assertEqual(repository.daily_outfit_item(self.owner, day), cape)
+            self.assertIsNone(repository.daily_outfit_item("another-role", day))
+
+    def test_rechecking_a_changed_garment_hides_only_the_automatic_choice_without_writing(self):
+        service = self.gated
+        service.wardrobe = WardrobeSettingsStub(enabled=True, prompt_enabled=True)
+        day = "2026-12-11"
+        at = self.tasks.now()
+        item = service.register_item(self.context, item_id="coat", name="风衣").unwrap()
+        self.assertEqual(service.prepare_daily_outfit(self.context, local_date=day), item)
+        # A pre-upgrade day's selection has no provenance, even if the garment changes.
+        with self.runtime.transaction() as db:
+            db.execute("""INSERT INTO wardrobe_daily_outfits
+                (owner_key, local_date, item_id, item_revision, created_at) VALUES (?, ?, ?, ?, ?)""",
+                (self.owner, "2026-12-10", item.item_id, item.revision, at.isoformat()))
+        marked = service.register_item(self.context, item_id="coat", name="风衣", tags=("萬聖節",)).unwrap()
+        with self.runtime.read_only_snapshot():
+            self.assertIsNone(service.prompt_material(self.context, local_date=day)["daily_outfit"])
+            self.assertEqual(service.assets.daily_outfit_item(self.owner, "2026-12-10"), marked)
+        # A candidate snapshot obtained before re-registration must not restore it.
+        self.assertIsNone(service.assets.choose_daily_item(self.owner, day, rotation_days=14,
+                                                           candidates=(item,), created_at=at))
+        self.assertIsNone(service.prepare_daily_outfit(self.context, local_date=day))
+        self.assertEqual(service.prepare_daily_outfit(self.context, local_date="2026-12-10"), marked)
+        service.assets.select_daily_item(self.owner, day, item.item_id, created_at=at)
+        self.assertEqual(service.prepare_daily_outfit(self.context, local_date=day), marked)
+
 
 class ReferenceConfigurationTests(unittest.TestCase):
     def test_the_defaults_keep_the_old_behaviour(self):

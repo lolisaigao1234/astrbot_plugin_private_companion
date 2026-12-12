@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, time, timedelta
 import hashlib
+import inspect
 from io import BytesIO
 import json
 import logging
@@ -25,12 +26,13 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.storage.generated_album import album_filename, hidden_album_ids
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
 from .models import MAX_ASSET_BYTES, ReferenceRole
+from .outfit_season import allows_daily_outfit, has_halloween_marker
 from .prompt_authoring import author_daily_outfit_prompt
+from .prompts import selected_outfit_text
 
 
 KIND = "role.daily_outfit"
@@ -49,6 +51,19 @@ logger = logging.getLogger(__name__)
 def daily_outfit_image_id(owner: str, local_date: str, content_hash: str) -> str:
     """Build a deterministic, role-scoped album identifier for one daily outfit photo."""
     return f"{DAILY_OUTFIT_IMAGE_PREFIX}{owner[:8].lower()}:{local_date}:{content_hash[:8].lower()}"
+
+
+def outfit_local_date(photos, context, at, *, fallback_timezone):
+    """Use the same role day as the photo task, even if the chat calendar differs."""
+    if photos is not None and context.scope.kind is ScopeKind.PRIVATE:
+        return photos._day(context, at)[0].isoformat()
+    return at.astimezone(ZoneInfo(fallback_timezone)).date().isoformat()
+
+
+def _choice_key(owner, day, item):
+    if item is None:
+        return None
+    return digest([owner, day.isoformat(), item.item_id, item.revision])
 
 
 def parse_daily_outfit_image_id(image_id: str) -> tuple[str, str, str] | None:
@@ -117,15 +132,16 @@ def list_daily_outfit_records(runtime, owner: str, *, hidden_ids=()) -> list[dic
     prefix = f"{PREFIX}{owner}:"
     prefix_end = f"{PREFIX}{owner};"
     rows = read_all(
-        "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+        "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ? ORDER BY key",
         (prefix, prefix_end),
     )
-    hidden = set(hidden_ids or ())
+    excluded = set(hidden_ids or ())
     data_root = getattr(runtime, "data_root", None)
     records = []
     for row in rows:
         key = row["key"]
-        local_date = key[len(prefix):] if isinstance(key, str) else ""
+        suffix = key[len(prefix):] if isinstance(key, str) else ""
+        local_date, separator, archived_hash = suffix.partition(":")
         if _LOCAL_DATE_RE.fullmatch(local_date) is None:
             continue
         try:
@@ -144,10 +160,11 @@ def list_daily_outfit_records(runtime, owner: str, *, hidden_ids=()) -> list[dic
             continue
         normalized_hash = content_hash.lower()
         image_id = daily_outfit_image_id(owner, local_date, normalized_hash)
-        if image_id in hidden:
+        if image_id in excluded or (separator and archived_hash != normalized_hash[:8]):
             continue
         if not _marker_file_available(data_root, marker):
             continue
+        excluded.add(image_id)
         records.append({
             "image_id": image_id,
             "local_date": local_date,
@@ -177,7 +194,10 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
     data_root = getattr(runtime, "data_root", None)
     if not callable(read_one) or data_root is None:
         return None
-    row = read_one("SELECT value FROM runtime_metadata WHERE key = ?", (f"{PREFIX}{owner}:{local_date}",))
+    key = f"{PREFIX}{owner}:{local_date}"
+    row = read_one("""SELECT value FROM runtime_metadata WHERE key IN (?, ?) AND json_valid(value)
+        AND lower(substr(json_extract(value, '$.photo.content_hash'), 1, 8)) = ? ORDER BY key LIMIT 1""",
+        (key, f"{key}:{hash_prefix}", hash_prefix))
     if row is None:
         return None
     try:
@@ -224,7 +244,7 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
     }
 
 PROMPT = """Create one image of this character wearing a newly designed outfit for today.
-Treat the material below as background. Use the character's persona and visual reference for identity, and prefer the explicit character profile when it supplies a detail. Preserve recognizable facial features, hair, build and visual style. Use the clothing preferences and any suggested garment as inspiration.
+Treat the material below as background. Use the character's persona and visual reference for identity, and prefer the explicit character profile when it supplies a detail. Preserve recognizable facial features, hair, build and visual style. If suggested_garment has selection_source "manual", preserve that outfit over profile clothing and preferences. Otherwise use clothing preferences and any suggested garment as inspiration.
 Read the day's agenda as an itinerary. Dress for its main occasion and any meaningful transitions between activities. Let the observed weather guide layers, fabrics, footwear and accessories where relevant. When outfit_prompt is supplied, preserve its clothing colors, fabrics, layers and accessories as today's plan. Use an adaptable outfit or a simple setting when the agenda or weather is missing.
 Show one cohesive outfit on the character in a natural three-quarter or full-length portrait with a visible face. Use a setting compatible with the plans. Keep the image free of text, labels, logos and collage panels."""
 PROFILE_FIELDS = ("name", "species", "gender", "age", "occupation", "appearance_points",
@@ -255,6 +275,18 @@ class DailyOutfitPhotos:
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()
 
+    def _matches_wardrobe(self, context, day, photo):
+        references = self.app.references
+        if references.wardrobe_prompt_options(context) is None:
+            if photo.get("wardrobe_choice") is not None:
+                return False
+            if "wardrobe_used" in photo:
+                return photo["wardrobe_used"] is False
+            # An unmarked legacy photo can never override a saved choice.
+        owner = references.owner(context)
+        item = references.assets.daily_outfit_item(owner, day.isoformat())
+        return photo.get("wardrobe_choice") == _choice_key(owner, day, item)
+
     def _read(self, key):
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?", (key,))
         return json.loads(row["value"]) if row else {}
@@ -278,6 +310,10 @@ class DailyOutfitPhotos:
             raise TaskError("daily_outfit_disabled", "enable daily outfit photos for this role")
 
     def share_photo(self, context, at):
+        with self.runtime.read_snapshot():
+            return self._share_photo(context, at)
+
+    def _share_photo(self, context, at):
         self._allowed(context, at)
         day, _, _ = self._day(context, at)
         photo = self._read(self._key(context, day)).get("photo")
@@ -287,6 +323,8 @@ class DailyOutfitPhotos:
                 or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
+        if not self._matches_wardrobe(context, day, photo):
+            return None
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
         if image_id in hidden_album_ids(self.runtime, context):
             return None
@@ -439,24 +477,33 @@ class DailyOutfitPhotos:
                 except Exception as error:
                     logger.debug("Daily outfit weather unavailable: %s", type(error).__name__)
         wardrobe = {}
+        selected, automatic = None, False
         references = self.app.references
-        try:
-            wardrobe_options = references.wardrobe_options(context)
-        except TaskError as error:
-            if error.code not in REVOCABLE_ABSENCE_CODES:
-                raise
-            wardrobe_options = {}
-        if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
-            wardrobe = {"preferences": wardrobe_options["tendency"][:500]}
-            selected = references.assets.daily_outfit_item(references.owner(context), day.isoformat())
+        wardrobe_options = references.wardrobe_prompt_options(context)
+        if wardrobe_options is not None:
+            preference = wardrobe_options["tendency"][:500].strip()
+            if preference and allows_daily_outfit(day.isoformat(), preference):
+                wardrobe["preferences"] = preference
+            selected, automatic = references.assets.daily_outfit_selection(references.owner(context), day.isoformat())
             if selected:
-                wardrobe["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
-        outfit = self.app.calendar_planning.today_outfit(context, at)
+                details = selected.description[:400]
+                tags = selected.tags
+                # Keep the explicit theme even when it falls beyond the photo's description budget.
+                if has_halloween_marker(selected.description) and not has_halloween_marker(details, *tags):
+                    tags = (*tags, "halloween")
+                wardrobe["suggested_garment"] = {"name": selected.name, "details": details, "tags": tags}
+                if not automatic:
+                    wardrobe["suggested_garment"]["selection_source"] = "manual"
         material = {"date": day.isoformat(), "character": role, "agenda": agenda,
                     "weather": weather, "wardrobe": wardrobe}
-        if outfit and outfit["local_date"] == day.isoformat():
-            material["outfit_prompt"] = outfit["prompt"]
-        return material
+        if selected is not None and automatic:
+            material["outfit_prompt"] = selected_outfit_text(selected)
+        elif selected is None:
+            outfit = self.app.calendar_planning.today_outfit(context, at)
+            if outfit and outfit["local_date"] == day.isoformat():
+                material["outfit_prompt"] = outfit["prompt"]
+        # Bind the photo to the exact garment used here, before model or Image I/O.
+        return material, _choice_key(references.owner(context), day, selected)
 
     async def generate(self, run):
         spec = run.task.spec
@@ -464,7 +511,7 @@ class DailyOutfitPhotos:
         day, zone, settings = self._day(context, spec.not_before)
         key = self._key(context, day)
         self.app.messages.image_quota.admit_proactive(context, at)
-        material = await self._materials(context, at, day, zone, settings)
+        material, choice = await self._materials(context, at, day, zone, settings)
         identity = self._identity(context, self.app.now())
         authored = await author_daily_outfit_prompt(
             app=self.app,
@@ -480,7 +527,31 @@ class DailyOutfitPhotos:
             "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
             authored.mode, authored.backend, authored.strategy, len(prompt),
         )
-        result = await self.port.generate_outfit_image(run, prompt, identity)
+        wardrobe_source = {"wardrobe_used": bool(material["wardrobe"])}
+        if choice is not None:
+            wardrobe_source["wardrobe_choice"] = choice
+
+        def check_outfit():
+            today, _, _ = self._day(context, self.app.now())
+            if today != day or not self._matches_wardrobe(context, today, wardrobe_source):
+                raise TaskError("daily_outfit_superseded", "the outfit changed before image submission")
+
+        # Check once after authoring and again at each actual backend submission.
+        with self.runtime.read_snapshot():
+            check_outfit()
+        started = False
+
+        def on_dispatch():
+            nonlocal started
+            with self.runtime.transaction():
+                check_outfit()
+                if not started:
+                    run.begin_effect()
+            started = True
+
+        generate = self.port.generate_outfit_image
+        kwargs = {"on_dispatch": on_dispatch} if "on_dispatch" in inspect.signature(generate).parameters else {}
+        result = await generate(run, prompt, identity, **kwargs)
         if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
             # The backend generated an image. Retain its receipt and the previous
             # photo while recording why this generation could not be displayed.
@@ -506,7 +577,8 @@ class DailyOutfitPhotos:
         with self.runtime.transaction() as connection:
             run.validate()
             run.record_operation(result.operation_id)
-            self._write(connection, key, {"task_id": spec.task_id, "photo": {
+            photo = {
+                **wardrobe_source,
                 "marker": marker.decode("ascii"), "content_hash": image.descriptor.content_hash,
                 "created_at": stamp(self.app.now()), "weather": material["weather"],
                 "activities": [item["activity"] for item in material["agenda"]],
@@ -514,7 +586,19 @@ class DailyOutfitPhotos:
                 "width": image.descriptor.width, "height": image.descriptor.height,
                 "size_bytes": image.descriptor.byte_count,
                 "generation_prompt": generation_prompt or {"positive": prompt, "negative": ""},
-            }})
+            }
+            if not self._matches_wardrobe(context, day, photo):
+                # A late result goes directly to the album, leaving the current photo in place.
+                archived = photo
+            else:
+                archived = self._read(key).get("photo")
+                if not isinstance(archived, dict) or self._matches_wardrobe(context, day, archived):
+                    archived = None
+                self._write(connection, key, {"task_id": spec.task_id, "photo": photo})
+            archived_hash = archived.get("content_hash") if archived else None
+            if isinstance(archived_hash, str) and _HEX64_RE.fullmatch(archived_hash.lower()):
+                # Only the unsuffixed day record may supply a default reference or a share.
+                self._write(connection, f"{key}:{archived_hash[:8].lower()}", {"photo": archived})
         return TaskResult("succeeded", effect="committed", result_ref=spec.task_id,
                           operation_id=result.operation_id, receipt_ref=result.receipt_ref)
 
