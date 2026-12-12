@@ -797,6 +797,38 @@ class TelegramGroupHostTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCa
         self.platform.client.send_chat_action = AsyncMock()
         self.platform.client.send_message = AsyncMock()
 
+    async def test_private_and_group_tool_profiles_never_advertise_qq_poke(self):
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.provider.entities import ProviderRequest
+        from astrbot_host.core_reply import prepare_core_reply_event
+        from astrbot_host.core_reply_tools import inject_core_reply_tools
+
+        group = await group_event(self.platform, text="@synthetic_bot 你好",
+                                  entities=[MessageEntity("mention", 0, 14)])
+        search = FunctionTool("web_search", "Search", {"type": "object"})
+        for event, setting, profiles in (
+            (telegram_event(self.platform), "private_tool_profile", ("full", "lean", "custom", "none")),
+            (group, "group_tool_profile", ("full", "standard", "lean")),
+        ):
+            event.created_at = self.clock.now().timestamp()
+            admission = require(await self.controller.group_reply_candidate(event)) if event is group else None
+            prepared = require(await self.controller.prepare_core_reply(event, group_admission=admission))
+            for profile in profiles:
+                with self.subTest(setting=setting, profile=profile):
+                    turn = {**prepared, setting: profile, "private_tool_groups": ("interaction", "memory")}
+                    prepare_core_reply_event(event, turn,
+                        authorize=lambda value, event=event: self.controller.authorize_core_reply(event, value))
+                    request = ProviderRequest(system_prompt="原人格", func_tool=ToolSet(tools=[search]))
+                    actions = inject_core_reply_tools(event, request, application=self.controller.session.application)
+
+                    self.assertIs(request.func_tool.get_tool("web_search"), search)
+                    if profile == "full":
+                        self.assertIsNotNone(request.func_tool.get_tool("companion_v2_turn_evidence"))
+                    self.assertNotIn("interaction.poke", actions)
+                    self.assertIsNone(request.func_tool.get_tool("companion_v2_interaction_poke"))
+                    self.assertNotIn("interaction.poke", request.system_prompt)
+                    self.assertNotIn("戳一戳/拍一拍", request.system_prompt)
+
     async def test_outgoing_mentions_and_optional_quote_use_the_original_topic(self):
         from astrbot_host.core_reply_outbound import prepare_core_reply_outbound_message
         from astrbot.core.message.message_event_result import MessageChain
@@ -2456,6 +2488,25 @@ class TelegramPrivateCommandTests(TelegramHostFixture, unittest.IsolatedAsyncioT
 
 
 class TelegramPrivateAdmissionTests(TelegramHostFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_unlisted_poke_cannot_dispatch_even_with_a_onebot_handler(self):
+        from astrbot_host.core_reply import prepare_core_reply_event
+        from astrbot_host.core_reply_tools import CoreReplyToolSession
+
+        app = await self.start_host()
+        event = telegram_event(self.platform)
+        event.created_at = self.clock.now().timestamp()
+        prepared = require(await self.controller.prepare_core_reply(event))
+        prepare_core_reply_event(event, prepared,
+            authorize=lambda value: self.controller.authorize_core_reply(event, value))
+        event.bot = NS(call_action=AsyncMock())
+        session = CoreReplyToolSession(event, event.get_extra(CORE_REPLY_CONTEXT_EXTRA), app)
+
+        result = json.loads(await session.call("interaction.poke", NS(context=NS(event=event)), {}))
+
+        self.assertEqual((result["state"], result["effect"], result.get("code")),
+                         ("failed", "none", "core_tool_unavailable"), result)
+        event.bot.call_action.assert_not_called()
+
     async def test_session_directory_ignores_unknown_and_keeps_the_observed_name(self):
         event = telegram_event(self.platform)
         original = event.message_obj.raw_message
