@@ -151,20 +151,30 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_generates_caches_and_sends_the_actual_image_once(self):
         await self.exercise_native_image_delivery("returned")
 
+    async def test_real_sdk_loop_sends_the_cached_image_without_a_model_preview(self):
+        await self.exercise_native_image_delivery("returned", vision=False)
+
     async def test_real_sdk_loop_reports_missing_image_send(self):
         await self.exercise_native_image_delivery("not_sent")
 
     async def test_real_sdk_loop_reports_unknown_image_send_without_replay(self):
         await self.exercise_native_image_delivery("unknown")
 
-    async def exercise_native_image_delivery(self, outcome):
+    async def test_real_sdk_loop_reports_unavailable_platform_as_failed(self):
+        await self.exercise_native_image_delivery("failed")
+
+    async def exercise_native_image_delivery(self, outcome, *, vision=True):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import ToolSet
         from astrbot.core.astr_agent_context import AstrAgentContext
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+        try:
+            from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
+        except ModuleNotFoundError as error:
+            if error.name != "astrbot.core.astr_agent_runtime":
+                raise
+            from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
         from astrbot.core.provider.entities import LLMResponse, ProviderRequest
         from astrbot.core.star.context import Context
         from astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
@@ -172,6 +182,8 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
         from tests.test_core_reply_pipeline import PipelineEvent
 
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
         editing = outcome == "not_sent"
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
@@ -183,7 +195,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         host = Context.__new__(Context)
         platform = NS(meta=lambda: NS(id="qq-main"),
                       send_by_session=AsyncMock(side_effect=TimeoutError if outcome == "unknown" else None))
-        host.platform_manager = NS(platform_insts=[platform])
+        host.platform_manager = NS(platform_insts=[] if outcome == "failed" else [platform])
         host.astrbot_config_mgr = NS(get_conf=lambda _: {})
         wrapper = ContextWrapper(context=AstrAgentContext(context=host, event=event))
         cached, requests = [], []
@@ -195,8 +207,14 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                     tools_call_name=[native_tool_name(action)],
                     tools_call_args=[{"prompt": "蓝色" if editing else "selfie，在书桌边穿着家居服"}])
             if len(requests) == 2:
-                results = "\n".join(message.content for message in wrapper.messages
-                                    if message.role == "tool" and isinstance(message.content, str))
+                contexts = arguments["contexts"]
+                if not vision:
+                    self.assertFalse(any(part.get("type") == "image_url"
+                                         for message in contexts if isinstance(message.get("content"), list)
+                                         for part in message["content"]))
+                # Only the synthetic model reads the SDK's tool message to choose its send argument.
+                results = "\n".join(message["content"] for message in contexts
+                                    if message["role"] == "tool" and isinstance(message.get("content"), str))
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
                 cached.append(Path(path))
                 self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else "red"))
@@ -215,12 +233,18 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                 await complete_generated_image_delivery(event, response, runner=runner)
                 restore_core_tool_dispatch(event, run_context)
 
-        provider = NS(provider_config={"id": "synthetic-image-model", "modalities": ["text", "image"]},
+        modalities = ["text", "tool_use", "image"] if vision else ["text", "tool_use"]
+        provider = NS(provider_config={"id": "synthetic-image-model", "modalities": modalities},
                       get_model=lambda: "synthetic", text_chat=text_chat)
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks())
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        if hasattr(wrapper.context, "_runtime"):
+            turn = NS(session=NS(_runner=runner))
+            wrapper.context._runtime = NS(active_turn=lambda umo: turn if umo == event.unified_msg_origin else None)
+        else:
+            from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+            _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
+            self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         self.addCleanup(restore_core_tool_dispatch, event)
         for _ in range(3):
             if runner.done():
@@ -230,9 +254,10 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(len(self.image_backend.calls), 1)
         self.assertEqual(len(cached), 1)
         final_text = runner.get_final_llm_resp().completion_text
-        if outcome == "not_sent":
+        if outcome in {"not_sent", "failed"}:
             platform.send_by_session.assert_not_awaited()
-            self.assertEqual(final_text, "给你看看。\n\n图片已生成，但这轮没有发送。")
+            self.assertEqual(final_text, "给你看看。\n\n图片已生成，但平台发送失败。" if outcome == "failed"
+                             else "给你看看。\n\n图片已生成，但这轮没有发送。")
             self.assert_no_reply_work(event)
             return
         platform.send_by_session.assert_awaited_once()
@@ -243,7 +268,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual(str(target), event.unified_msg_origin)
         self.assertEqual(message.get_plain_text(), "")
         self.assertEqual([type(part) for part in message.chain], [Image])
-        self.assertEqual(len([part for part in message.chain if isinstance(part, Image)]), 1)
+        self.assertEqual(message.chain[0].path, str(cached[0].resolve()))
         self.assert_no_reply_work(event)
 
     async def test_native_image_request_switch_is_consumed_before_provider_dispatch(self):
