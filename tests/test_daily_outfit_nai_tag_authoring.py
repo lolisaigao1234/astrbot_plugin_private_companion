@@ -535,6 +535,11 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
                 scene = "1girl, solo, selfie, " + clothing
                 tags = build_deterministic_scene_tags(scene, include_character=True)
                 self.assertEqual(tags.split(", "), ["1girl", "solo", "selfie", "cozy loungewear"])
+                bounded = build_deterministic_scene_tags(
+                    "1girl, solo, selfie, bedroom, soft lighting, " + clothing,
+                    include_character=True, max_chars=45)
+                self.assertLessEqual(len(bounded), 45)
+                self.assertEqual(bounded.split(", ").count("cozy loungewear"), 1)
         self.assertEqual(build_deterministic_scene_tags("no humans, chair, indoors, 居家服"),
                          "no humans, chair, indoors")
 

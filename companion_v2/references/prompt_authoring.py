@@ -1316,6 +1316,15 @@ def build_deterministic_scene_tags(
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
+    homewear = (_translate_lexicon(cleaned, _HOMEWEAR)
+                if include_character and not _looks_like_raw_json_blob(cleaned) else [])
+
+    def bounded(tags):
+        # Keep ordinary tag order, but give explicit clothing priority over a long scene.
+        if homewear and len(", ".join(tags)) > max_chars:
+            tags = [*homewear, *tags]
+        return _join_tags_bounded(tags, max_chars=max_chars)
+
     # Validation can keep the English tags while dropping an explicit Chinese garment.
     existing = normalize_and_validate_tag_prompt(cleaned, min_tags=3, max_chars=max_chars)
     if existing is not None:
@@ -1323,10 +1332,8 @@ def build_deterministic_scene_tags(
             appearance = extract_appearance_tags(persona, role_profile, max_tags=12)
             existing_lower = existing.casefold()
             extra = [tag for tag in appearance if tag.casefold() not in existing_lower]
-            homewear = [] if _looks_like_raw_json_blob(cleaned) else _translate_lexicon(cleaned, _HOMEWEAR)
             if extra or homewear:
-                return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing), *homewear],
-                                          max_chars=max_chars)
+                return bounded([*extra[:8], *_split_tag_candidates(existing), *homewear])
         return existing
 
     # Extract any valid English fragments + translate Chinese visual/scene/garment/appearance cues.
@@ -1356,7 +1363,7 @@ def build_deterministic_scene_tags(
     if not english_parts and not scene_tags:
         tags.extend(("daily life scene", "warm natural light") if include_character else ("peaceful everyday scenery", "soft natural light"))
     tags.extend(("atmospheric lighting", "detailed background", "clean composition", "no text"))
-    return _join_tags_bounded(tags, max_chars=max_chars)
+    return bounded(tags)
 
 
 def _compact_daily_outfit_material(material: Mapping[str, Any]) -> dict[str, Any]:
