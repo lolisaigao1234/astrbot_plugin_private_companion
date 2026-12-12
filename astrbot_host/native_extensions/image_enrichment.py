@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from companion_v2.conversation.media.output_settings import effective_settings
 from companion_v2.references.daily_outfit import outfit_local_date
-from companion_v2.references.prompts import requests_outfit_change
+from companion_v2.references.prompts import requests_outfit_change, wardrobe_for_change
 from .usage import TokenUsageTracker, tracked_text_chat
 
 _TURN = ContextVar("image_enrichment_turn", default=None)
@@ -139,10 +139,10 @@ async def collect_fields(registry, invocation, request, session, *, guard):
             fields["current_state"] = {key: values[key] for key in (
                 "location", "mood", "energy", "busy", "presence", "sleep", "environment_feeling", "outfit") if values.get(key) is not None}
         guard()
-    if prepared and requests_outfit_change(original):
+    changing = prepared and requests_outfit_change(original)
+    if changing:
         fields.get("role_profile", {}).pop("clothing", None)
         fields.get("current_state", {}).pop("outfit", None)
-        return fields
     references = getattr(registry.application, "references", None)
     if references is not None:
         name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
@@ -153,8 +153,13 @@ async def collect_fields(registry, invocation, request, session, *, guard):
         local_date = outfit_local_date(getattr(registry.application, "daily_outfit", None), context, at,
                                        fallback_timezone=name)
         material = references.prompt_material(context, local_date=local_date)
-        fields["current_outfit"] = material.get("daily_outfit")
-        fields["available_outfits"] = material.get("wardrobe")
+        if changing:
+            wardrobe = wardrobe_for_change(material)
+            if wardrobe:
+                fields["available_outfits"] = wardrobe
+        else:
+            fields["current_outfit"] = material.get("daily_outfit")
+            fields["available_outfits"] = material.get("wardrobe")
         guard()
     return fields
 

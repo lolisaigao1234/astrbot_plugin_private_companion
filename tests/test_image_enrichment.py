@@ -112,6 +112,11 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
     async def test_change_for_this_selfie_does_not_restore_the_daily_outfit_during_enrichment(self):
         text = "这次换成蓝色睡衣，给我拍一张自拍"
         self.messages.role_profile_context.capture.return_value["fields"]["clothing"] = "冬季大衣"
+        pajamas = {"id": "night", "name": "蓝色睡衣"}
+        self.app.references.prompt_material.return_value = {
+            "daily_outfit": {"item_id": "day", "name": "羊毛衫"},
+            "wardrobe": {"items": [{"id": "day", "name": "羊毛衫"}, pajamas]},
+        }
         with module.image_enrichment_context({"native_input": NS(text=text)}, self.context):
             await self.enrich()
         fields = self.fields()
@@ -119,7 +124,7 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["role_profile"]["hair"], "黑发")
         self.assertNotIn("clothing", fields["role_profile"])
         self.assertNotIn("current_outfit", fields)
-        self.assertNotIn("available_outfits", fields)
+        self.assertEqual(fields["available_outfits"]["items"], [pajamas])
 
     async def test_prepared_context_does_not_cross_role_scope_and_resets(self):
         with module.image_enrichment_context({"text": "other role secret"}, NS(key="other")):

@@ -313,7 +313,8 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         material["references"].insert(0, photo)
         material["daily_outfit"]["asset_id"] = "beige-shirt"
         material["references"].append({"id": "beige-shirt", "roles": ["outfit"], "label": "米色家居服"})
-        material["wardrobe"]["items"] = [{"name": "米色家居服"}]
+        dress = {"id": "dress", "name": "蓝色连衣裙"}
+        material["wardrobe"]["items"] = [{"name": "米色家居服"}, dress]
         self.prepared["native_input"].text = "这次换上蓝色连衣裙，拍一张自拍"
         self.inject()
         stable = self.request.system_prompt
@@ -321,6 +322,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         await inject_core_reply_perception_context(self.event, self.request)
         current = self.payload()["image_reference_material"]
         self.assertEqual([item["id"] for item in current["references"]], ["role-face"])
+        self.assertEqual(current["wardrobe"], {"tendency": "居家", "items": [dress]})
         self.assertNotIn("daily_outfit_photo", current)
         self.assertNotIn("米色家居服", json.dumps(current, ensure_ascii=False))
         material["daily_outfit"]["asset_id"] = "role-face"
@@ -336,13 +338,13 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
             "reference_ids": ["role-face"], "reference_roles": ["outfit"]})
         self.assertEqual((action, call["reference_ids"], call["reference_roles"]),
                          ("image.edit", ["role-face"], ["identity"]))
-        for text in ("换掉今天的穿搭再拍一张", "把衣服换成粉色再自拍", "换一身居家服拍张自拍"):
+        for text in ("换掉今天的穿搭再拍一张", "把衣服换成粉色再自拍", "换一身居家服拍张自拍", "请换上蓝色旗袍自拍"):
             self.prepared["native_input"].text = text
             self.inject()
             await inject_core_reply_perception_context(self.event, self.request)
             self.assertNotIn("daily_outfit_photo", self.payload()["image_reference_material"])
         for text in ("看看今天的穿搭", "不要换装，换个背景拍自拍", "我换上了蓝色连衣裙，你呢？",
-                     "只把背景换成蓝色，保留衣服"):
+                     "只把背景换成蓝色，保留衣服", "只把背景换成蓝色并保留衣服", "颜色换成红色但保持衣服不变"):
             self.prepared["native_input"].text = text
             self.inject()
             await inject_core_reply_perception_context(self.event, self.request)
