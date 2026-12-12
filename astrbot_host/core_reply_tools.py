@@ -959,6 +959,8 @@ class CoreReplyToolSession:
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
             validate(arguments, schema)
+            # AstrBot caches the result under the requested tool, even if references change the route.
+            requested_action = action
             image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
             if action in {"image.generate", "image.edit"}:
                 from .core_reply_image_prompt import resolve_identity_reference_call
@@ -1128,7 +1130,7 @@ class CoreReplyToolSession:
                     if auto_outcome is not None:
                         return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
-                    offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
+                    offer_generated_images(self, native_tool_name(requested_action), call_id, result.get("artifact_ids", ()))
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])

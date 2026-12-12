@@ -312,6 +312,13 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_sends_the_cached_image_without_a_model_preview(self):
         await self.exercise_native_image_delivery("returned", vision=False)
 
+    async def test_real_sdk_loop_tracks_a_generation_resolved_as_an_identity_edit(self):
+        identity = self.register_base_identity()
+        await self.exercise_native_image_delivery("returned", vision=False, generated_color="blue")
+        (invocation, references), = self.image_backend.calls
+        self.assertEqual(invocation.operation, "edit")
+        self.assertEqual([(ref.role, ref.data) for ref in references], [("identity", identity)])
+
     async def test_real_sdk_loop_reports_missing_image_send(self):
         await self.exercise_native_image_delivery("not_sent")
 
@@ -321,7 +328,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_reports_unavailable_platform_as_failed(self):
         await self.exercise_native_image_delivery("failed")
 
-    async def exercise_native_image_delivery(self, outcome, *, vision=True):
+    async def exercise_native_image_delivery(self, outcome, *, vision=True, generated_color="red"):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
         from astrbot.core.agent.run_context import ContextWrapper
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
@@ -375,7 +382,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                                     if message["role"] == "tool" and isinstance(message.get("content"), str))
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
                 cached.append(Path(path))
-                self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else "red"))
+                self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else generated_color))
                 if outcome == "not_sent":
                     return LLMResponse(role="assistant", completion_text="给你看看。")
                 return LLMResponse(role="assistant", completion_text="", tools_call_ids=["selfie-send"],
@@ -853,7 +860,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)
 
-    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+    def register_base_identity(self):
         from companion_v2.references.usage import default_usage
         config = ReferenceConfigurationOwner(self.runtime)
         config.write(reference_target(self.context), reference_fields(),
@@ -870,6 +877,10 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         repository.update_registration(owner, asset.asset_id, label="基础图",
             roles=(ReferenceRole.IDENTITY,), expected_revision=asset.revision,
             updated_at=self.clock.now(), usage={**default_usage(), "base_identity": True})
+        return payload
+
+    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+        payload = self.register_base_identity()
         event, request = self.prepare("native-base-default", text="来张角色自拍")
         received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
         self.assertIsInstance(received, CallToolResult, received)
