@@ -324,6 +324,7 @@ _GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
     ("短裤", "shorts"),
     ("背带裤", "overalls"),
     ("家居服", "cozy loungewear"),
+    ("居家服", "cozy loungewear"),
     ("睡衣", "pajamas"),
     ("运动服", "sportswear"),
     ("制服", "uniform"),
