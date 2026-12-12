@@ -2043,8 +2043,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
-            return
+        if not event_has_video(event, include_quoted=include_quoted):
+            if prepared.get("explicit_group_video") or not peek(key_from_context(context)):
+                return
         native = getattr(self.staging, "context", None)
         if native is None:
             return
@@ -2473,8 +2474,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if scope is None or getattr(getattr(scope, "kind", None), "value", None) != "group":
             return
+        # Consume this speaker's pending clip even when Telegram refused the explicit video.
         locators = take(key_from_context(context))
-        if not locators:
+        if not locators or state.get("explicit_group_video"):
             return
         from .astrbot_host.core_reply_perception import extract_video_question, video_request_state
         if video_request_state(request) in ("native_summary", "sampled_frames", "native_and_sampled", "external_summary"):

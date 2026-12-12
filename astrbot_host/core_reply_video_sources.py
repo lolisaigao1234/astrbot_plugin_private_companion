@@ -137,6 +137,41 @@ def file_is_video(part):
     return False
 
 
+def telegram_group_has_video(message, quotes):
+    """Check authenticated group components before Telegram intake replaces refused media."""
+    from astrbot.core.message.components import File, Reply, Video
+
+    def is_video(part):
+        return type(part) is Video or type(part) is File and file_is_video(part)
+
+    def native_video(post):
+        return bool(post.video or post.video_note or post.animation
+                    or post.document and video_file_suffix(post.document.file_name or ""))
+
+    # The SDK omits media without a location. Albums can also include components
+    # from later updates that are not in the first update's native message.
+    raw = message.raw_message.message
+    parts = message.message
+    if native_video(raw) or any(is_video(part) for part in parts):
+        return True
+    original = raw.reply_to_message
+    for quote in quotes:
+        if (not original or str(original.message_id) != quote.message_id
+                or str(getattr(original.from_user, "id", None)) != quote.sender_id):
+            continue
+        # A selected caption has only Plain in the SDK reply chain. Its verified
+        # original can rule out a previous clip, never authorize a download.
+        if native_video(original):
+            return True
+        # A document's video suffix may be present only on the SDK file location.
+        reply = parts[quote.position] if quote.position < len(parts) else None
+        if (original.document and isinstance(reply, Reply) and str(reply.id) == quote.message_id
+                and str(reply.sender_id) == quote.sender_id
+                and any(type(item) is File and file_is_video(item) for item in reply.chain or ())):
+            return True
+    return False
+
+
 def video_positions(event, *, video_type, component_reader=None, limit=MAX_VIDEOS):
     """读这条消息里的视频位置（含群/私聊 ``.mp4`` 等视频 File 段，排除 ``.ts``）。
 
