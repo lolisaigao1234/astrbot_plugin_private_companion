@@ -6,11 +6,12 @@ THEMES = {
     "film": "影视", "other": "其他",
 }
 OTHER = "other"
-CHOICES = "、".join(f"{theme}（{label}）" for theme, label in THEMES.items())
-_LABELS = {label.casefold(): theme for theme, label in THEMES.items()}
+_DISPLAY = {theme: f"{theme}（{label}）" for theme, label in THEMES.items()}
+CHOICES = "、".join(_DISPLAY.values())
+_BY_TEXT = {text.casefold(): theme for theme, label in THEMES.items()
+            for text in (theme, label, _DISPLAY[theme])}
 
 
 def theme_of(value):
-    """Read a model-supplied Theme or its label; anything outside the fixed list counts as other."""
-    theme = value.strip().casefold() if isinstance(value, str) else None
-    return theme if theme in THEMES else _LABELS.get(theme, OTHER)
+    """Read a fixed Theme ID, label or full prompt choice. Anything else counts as other."""
+    return _BY_TEXT.get(value.strip().casefold(), OTHER) if isinstance(value, str) else OTHER

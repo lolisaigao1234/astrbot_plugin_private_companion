@@ -571,9 +571,16 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("step", runner.__dict__)
 
     async def test_cached_image_observation_preserves_native_tool_results_on_failure(self):
+        from astrbot.core.agent.tool_image_cache import CachedImage
+        from astrbot.core.provider.entities import LLMResponse
+
         event, prepared, req = await self.prepare("tool-cached-image")
         runner = NativeRunnerFixture(event, req, [[response()]])
-        cached, untouched = NS(content_hash="native-image-hash"), NS(kind="tool_result")
+        name = "companion_v2_reaction_search"
+        batch = LLMResponse(role="assistant", tools_call_name=[name], tools_call_args=[{}], tools_call_ids=["reaction"])
+        cached = CachedImage(tool_call_id="reaction", tool_name=name, file_path=str(self.root / "reaction.png"),
+                             mime_type="image/png")
+        untouched = NS(kind="tool_result")
         item = NS(kind="cached_image", cached_image=cached)
         async def native_tools(*args, **kwargs):
             yield item
@@ -581,7 +588,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         runner._handle_function_tools = native_tools
         self.register(event, runner)
         with patch("astrbot_host.core_reply_reactions.observe_core_cached_image", side_effect=OSError("optional record unavailable")) as observe:
-            results = [result async for result in runner._handle_function_tools(llm_response=response())]
+            results = [result async for result in runner._handle_function_tools(llm_response=batch)]
         self.assertEqual(results, [item, untouched])
         self.assertIs(results[0], item)
         observe.assert_called_once_with(event, cached)

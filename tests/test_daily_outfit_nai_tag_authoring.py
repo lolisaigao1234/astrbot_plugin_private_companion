@@ -30,6 +30,7 @@ from companion_v2.references.prompt_authoring import (
     author_daily_outfit_prompt,
     author_scene_image_prompt,
     build_deterministic_daily_outfit_tags,
+    build_deterministic_scene_tags,
     compact_visual_persona,
     detect_image_prompt_mode,
     extract_appearance_tags,
@@ -383,6 +384,17 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             "```json\n{\"prompt\": \"1girl, solo, silver hair, amber eyes, trench coat, rainy day, no text\"}\n```"
         )
         self.assertEqual(valid, "1girl, solo, silver hair, amber eyes, trench coat, rainy day, no text")
+
+    def test_scene_fallback_tags_explicit_homewear_once_for_either_spelling(self):
+        for scene, include_character, expected in (
+            ("换上家居服后自拍", True, 1),
+            ("换上居家服后自拍", True, 1),
+            ("穿着家居服自拍，居家服袖口有花纹", True, 1),
+            ("居家自拍", True, 0),
+            ("椅子上放着居家服", False, 0),
+        ):
+            tags = build_deterministic_scene_tags(scene, include_character=include_character)
+            self.assertEqual(tags.split(", ").count("cozy loungewear"), expected, scene)
 
     async def test_scene_authoring_handles_qzone_life_and_proactive_for_nai_vs_natural(self):
         # 1. NAI backend + Chinese scenery prompt (include_character=False) -> pure English tags with no humans
