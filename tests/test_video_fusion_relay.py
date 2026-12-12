@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -61,6 +63,29 @@ from astrbot_host.video.openai_compat_video import (
 from astrbot_host.video.core_understanding import select_native_video_routes, summarize_original_video
 from tests.test_main_no_reply import ENTRY
 from tests.video_support import video_bytes
+
+
+@contextmanager
+def encoded_clip(content, *, original_s, output_s):
+    """Simulate only the ffmpeg/ffprobe boundary, including an unavailable duration."""
+    popen = subprocess.Popen
+
+    def launch(args, **kwargs):
+        if args[0] not in ("ffprobe", "ffmpeg"):
+            return popen(args, **kwargs)
+        path = Path(args[-1])
+        stdout = b""
+        if "-show_entries" in args:
+            duration = output_s if path.read_bytes() == content else original_s
+            stdout = json.dumps({"format": {"format_name": "mp4", "duration": duration}}).encode()
+        elif "-fs" in args:
+            path.write_bytes(content)
+        else:
+            raise AssertionError(args)
+        return NS(returncode=0, communicate=lambda **kw: (stdout, b""))
+
+    with patch("shutil.which", side_effect=lambda name: name), patch("subprocess.Popen", side_effect=launch):
+        yield
 
 
 def _video_context(scope_kind=ScopeKind.PRIVATE):
@@ -437,6 +462,40 @@ class LimitsCacheCompressorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sniff_video_container(transcoded.content), "mp4")
             self.assertGreater(inspect_container(transcoded.content).duration_ms, 0)
 
+    def test_compression_detects_a_measured_early_end_but_ignores_rounding(self):
+        for duration, truncated in ((10.0, True), (11.99, False), (12.0, False)):
+            with self.subTest(duration=duration), encoded_clip(b"encoded", original_s=12.0, output_s=duration):
+                result = compress_video(bytes(300_000), target_bytes=256 * 1024)
+                self.assertEqual(result.truncated, truncated)
+                self.assertEqual(result.duration_s, duration)
+
+    def test_unmeasured_output_never_inherits_a_bitrate_or_trimming_estimate(self):
+        for action, source in (("truncate", 12.0), ("compress", 12.0), ("compress", None)):
+            with self.subTest(action=action, source=source), encoded_clip(b"encoded", original_s=source, output_s=None):
+                result = compress_video(bytes(300_000), target_bytes=256 * 1024,
+                                        max_duration_s=10, oversize_action=action)
+                self.assertEqual(result.truncated, action == "truncate")
+                self.assertIsNone(result.duration_s)
+
+    async def test_preparation_ignores_legacy_estimates_and_reuses_measured_coverage(self):
+        source = bytes(1024 * 1024 + 1)
+        settings = {"video_understanding_target_mb": 1}
+        with TemporaryDirectory() as tmp:
+            cache = CompressCache(tmp)
+            # v1 key for this source and policy, when an estimate could look like a measured duration.
+            cache.put("d6971bd34f00f5b4bc7075c718304cfc548e4dc9c9bd06777c6a59654fc8fb14",
+                      CachedCompressedVideo(b"old", "video/mp4", True, False, 12.0, 12.0, len(source)))
+            fusion = VideoFusionService(compress_cache=cache)
+            self.addCleanup(fusion.close)
+            with encoded_clip(b"clip", original_s=12.0, output_s=10.0):
+                first = await fusion.prepare_video(source, settings=settings)
+            self.assertEqual((first.truncated, first.duration_s, first.original_duration_s), (True, 10.0, 12.0))
+            with patch("subprocess.Popen", side_effect=AssertionError("cache hit should not re-encode")):
+                fallback = await fusion.analyze_video(source, routes=(), settings=settings,
+                                                      summarize_fn=summarize_original_video)
+            self.assertEqual((fallback.status, fallback.prepared_bytes), ("failed", b"clip"))
+            self.assertEqual((fallback.truncated, fallback.duration_s, fallback.original_duration_s), (True, 10.0, 12.0))
+
     def test_valid_mp4_ftyp_fast_path_skips_subprocesses(self):
         valid_mp4 = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 64
         with patch("astrbot_host.video.compressor._run_subprocess", side_effect=AssertionError("must not spawn subprocess")):
@@ -531,6 +590,114 @@ class LimitsCacheCompressorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.text, "这段视频是一只猫在打盹。")
         self.assertTrue(outcome.compressed)
         self.assertEqual(seen_bytes, [(valid_out_mp4, "video/mp4")])
+
+
+class VideoCoveragePipelineTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = patch("astrbot.core.utils.astrbot_path.get_astrbot_temp_path", return_value=tmp.name)
+        root.start()
+        self.addCleanup(root.stop)
+        self.path = Path(tmp.name) / "clip.mp4"
+        self.settings = {**DEFAULTS, "video_understanding_target_mb": 1,
+                         "video_understanding_oversize_action": "truncate", "video_understanding_max_duration_seconds": 10}
+        self.create = AsyncMock(return_value={"choices": [{"message": {"content": "蓝色画面"}}]})
+        provider = NS(provider_config={"type": "openai_chat_completion", "model": "gpt-4o"},
+                      client=NS(chat=NS(completions=NS(create=self.create))))
+        host = NS(get_provider_by_id=lambda _id: None, get_all_providers=lambda: [provider])
+        app = NS(reply_settings=NS(capture=lambda *_: {"settings": self.settings}))
+        self.plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        self.plugin.staging = NS(now=lambda: None, context=host, session=NS(application=app))
+        self.addCleanup(self.plugin._video_fusion().close)
+        self.event = NS(get_extra=lambda _key: {"prepared": {"context": _video_context()}})
+
+    async def attach(self):
+        part = TextPart(text=f"[Video Attachment: name clip.mp4, path {self.path}]")
+        request = NS(prompt="结尾发生了什么？", extra_user_content_parts=[part])
+        await self.plugin.restate_companion_core_video_state(self.event, request)
+        return request
+
+    def write_oversize_source(self):
+        # A valid MP4 free box puts the 12 s synthetic clip above the 1 MiB target.
+        self.path.write_bytes(video_bytes(count=120) + b"\x00\x10\x00\x08free" + bytes(1024 * 1024))
+
+    async def test_vision_distinguishes_the_same_bytes_as_a_file_and_as_a_prefix(self):
+        clip = video_bytes(count=100)
+        with encoded_clip(clip, original_s=12.0, output_s=10.0):
+            self.path.write_bytes(clip)
+            whole = await self.attach()
+            self.path.write_bytes(video_bytes(count=120))
+            prefix = await self.attach()
+        self.assertEqual(video_request_state(whole), "native_summary")
+        self.assertNotIn("整段视频", whole.extra_user_content_parts[-1].text)
+        self.assertNotIn("开头片段", whole.extra_user_content_parts[-1].text)
+        self.assertIn("开头片段", prefix.extra_user_content_parts[-1].text)
+        inputs = [call.kwargs["messages"][0]["content"] for call in self.create.await_args_list]
+        self.assertEqual(len(inputs), 2, "vision cache must distinguish different coverage")
+        self.assertEqual(inputs[0][1], inputs[1][1], "both requests send the same 10 s clip")
+        prompts = [parts[0]["text"] for parts in inputs]
+        self.assertNotIn("开头片段", prompts[0])
+        self.assertIn("开头片段", prompts[1])
+        self.assertIn("10 秒", prompts[1])
+        self.assertIn("后段", prompts[1])
+        self.assertIn("结尾发生了什么？", prompts[1])
+        self.assertNotIn("原始视频", prompts[1])
+
+    async def test_chat_and_placeholder_limit_cached_narration_to_the_measured_prefix(self):
+        self.settings["video_understanding_oversize_action"] = "compress"
+        self.write_oversize_source()
+        with encoded_clip(video_bytes(count=95), original_s=12.0, output_s=9.5):
+            request = await self.attach()
+        await self.plugin.restate_companion_core_video_state(self.event, request)
+        self.assertEqual(video_request_state(request), "native_summary")
+        placeholder, summary = request.extra_user_content_parts
+        self.assertTrue(summary._no_save)
+        self.assertIn("视觉服务", summary.text)
+        self.assertIn("蓝色画面", summary.text)
+        prompt = self.create.await_args.kwargs["messages"][0]["content"][0]["text"]
+        for text in (prompt, placeholder.text, summary.text):
+            self.assertIn("开头片段", text)
+            self.assertIn("9.5 秒", text)
+            self.assertIn("后段未提供", text)
+            self.assertNotIn("整段视频", text)
+            self.assertNotIn(str(self.path), text)
+        cached = await self.attach()
+        self.assertEqual([p.text for p in cached.extra_user_content_parts], [placeholder.text, summary.text])
+        self.create.assert_awaited_once()
+
+    async def test_unmeasured_output_does_not_turn_a_limit_into_a_viewing_claim(self):
+        self.write_oversize_source()
+        for action, expected in (("truncate", "时长未知"), ("compress", "无法确认")):
+            self.settings["video_understanding_oversize_action"] = action
+            with self.subTest(action=action), encoded_clip(video_bytes(count=100), original_s=12.0, output_s=None):
+                request = await self.attach()
+                prompt = self.create.await_args.kwargs["messages"][0]["content"][0]["text"]
+                for text in (prompt, *(p.text for p in request.extra_user_content_parts)):
+                    self.assertIn(expected, text)
+                    self.assertNotIn("10 秒", text)
+                    self.assertEqual("开头片段" in text, action == "truncate")
+
+    async def test_failed_vision_only_supplies_frames_from_the_prefix_without_audio(self):
+        self.create.side_effect = RuntimeError("vision unavailable")
+        self.path.write_bytes(video_bytes(count=120))
+        with encoded_clip(video_bytes(count=100), original_s=12.0, output_s=10.0):
+            request = await self.attach()
+        self.assertEqual(video_request_state(request), "sampled_frames")
+        placeholder, caption = request.extra_user_content_parts[:2]
+        self.assertIn("开头片段", placeholder.text)
+        self.assertIn("开头片段", caption.text)
+        self.assertIn("音轨未读取", caption.text)
+        self.assertIn("不猜测帧间动作", caption.text)
+        self.assertIn("1/100", request.extra_user_content_parts[2].text)
+
+    async def test_unreadable_attachment_only_leaves_a_failure_notice(self):
+        request = await self.attach()
+        placeholder, notice = request.extra_user_content_parts
+        self.assertIn("暂无法读取", placeholder.text)
+        self.assertIn("获取失败", notice.text)
+        self.assertEqual(video_request_state(request), "absent")
+        self.create.assert_not_awaited()
 
 
 class CoreFusionPerceptionPipelineTests(unittest.IsolatedAsyncioTestCase):
