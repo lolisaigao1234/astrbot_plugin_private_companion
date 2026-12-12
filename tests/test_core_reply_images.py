@@ -881,6 +881,8 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
 
     async def test_default_base_identity_upload_and_explicit_opt_out(self):
         payload = self.register_base_identity()
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
+                              {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
         event, request = self.prepare("native-base-default", text="来张角色自拍")
         received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
         self.assertIsInstance(received, CallToolResult, received)
