@@ -89,16 +89,19 @@ class VideoBrowseTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.api.search_keywords(), ["编程", "VTuber", "日本ACGN", "环境声音"])
 
     async def test_a_resting_theme_leaves_search_and_the_skim_interests_but_not_the_candidates(self):
-        verdict = {"reaction": "好香。", "like": True, "favorite": False, "follow": False, "main_theme": "food",
-                   "topics": [{"name": "烤肉", "weight": 0.9, "theme": "food"}], "creator_weight": 0.8}
+        verdict = {"reaction": "好香。", "like": True, "favorite": False, "follow": False, "creator_weight": 0.8}
         meta = {"bvid": "BV1xx411c7mF", "title": "烤肉", "uploader": "大厨", "uploader_mid": 7, "duration": 60,
                 "tags": [], "source": "chat", "url": "https://www.bilibili.com/video/BV1xx411c7mF"}
         self.app.role_interests.apply_reaction(self.context, {"topics": [
             {"name": "环境声音", "weight": 0.8, "theme": "music"}]}, uploader=None, at=self.clock.now())
         with patch.object(self.native.provider, "text_chat", new_callable=AsyncMock) as chat:
-            chat.return_value = NS(completion_text=json.dumps(verdict))
+            main, topic = "food", "food（美食）"
             for page in range(1, 6):
+                chat.return_value = NS(completion_text=json.dumps({**verdict, "main_theme": main,
+                    "topics": [{"name": "烤肉", "weight": 0.9, "theme": topic}]}))
                 await self.api.react("笔记", {**meta, "page": page}, unified_msg_origin="qq-main:FriendMessage:200")
+                main, topic = topic, main
+            self.assertEqual(self.app.role_interests.resting_themes(self.context), {"food"})
             keywords = await self.api.search_keywords()
             chat.return_value = NS(completion_text=json.dumps({"pick": CANDIDATE["id"], "reason": "想听雨。"}))
             self.assertEqual((await self.api.decide_skim([{**CANDIDATE, "uploader": "大厨"}]))["pick"], CANDIDATE["id"])
