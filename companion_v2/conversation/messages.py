@@ -748,13 +748,18 @@ class ConversationMessages:
                     has_edit = "image.edit" in actions
                     has_generate = "image.generate" in actions
                     if has_edit or has_generate:
-                        from zoneinfo import ZoneInfo
+                        from companion_v2.references.daily_outfit import outfit_local_date
                         from companion_v2.references.prompts import (
                             image_reference_instruction,
+                            reference_material_for_turn,
                             text_wardrobe_instruction,
                         )
-                        local_date = calendar_at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
+                        local_date = outfit_local_date(getattr(self.reference_materials, "daily_outfit", None),
+                            context, calendar_at, fallback_timezone=timezone_name)
                         material = self.reference_materials.prompt_material(context, local_date=local_date)
+                        turn_text = "\n".join([primary.payload, *(item.payload for item in contributions
+                            if item.purpose.startswith("merged_input:"))])
+                        material = reference_material_for_turn(material, turn_text)
                         instruction = (
                             image_reference_instruction(material)
                             if has_edit

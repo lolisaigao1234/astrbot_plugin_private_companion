@@ -109,6 +109,18 @@ class ImageEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         self.registry.persona_guard.assert_awaited_once_with(self.context.scope, self.context.role_binding)
         self.app.references.prompt_material.assert_called_once()
 
+    async def test_change_for_this_selfie_does_not_restore_the_daily_outfit_during_enrichment(self):
+        text = "这次换成蓝色睡衣，给我拍一张自拍"
+        self.messages.role_profile_context.capture.return_value["fields"]["clothing"] = "冬季大衣"
+        with module.image_enrichment_context({"native_input": NS(text=text)}, self.context):
+            await self.enrich()
+        fields = self.fields()
+        self.assertEqual(fields["user_request"], text)
+        self.assertEqual(fields["role_profile"]["hair"], "黑发")
+        self.assertNotIn("clothing", fields["role_profile"])
+        self.assertNotIn("current_outfit", fields)
+        self.assertNotIn("available_outfits", fields)
+
     async def test_prepared_context_does_not_cross_role_scope_and_resets(self):
         with module.image_enrichment_context({"text": "other role secret"}, NS(key="other")):
             await self.enrich()

@@ -47,6 +47,25 @@ class BaseIdentityPolicyTests(unittest.TestCase):
         self.assertEqual(result["reference_ids"], ["outfit", "base-face"])
         self.assertEqual(result["reference_roles"], ["outfit", "identity"])
 
+    def test_one_off_change_discards_daily_clothing_but_keeps_identity_and_selected_pose(self):
+        self.session.prepared = {"native_input": NS(text="改穿黑色西装再拍一张自拍")}
+        daily_id = "wardrobe-outfit:12345678:2026-10-20:12345678"
+        args = {"prompt": "黑色西装自拍", "reference_ids": [daily_id],
+                "reference_indices": [], "reference_roles": ["outfit"]}
+        action, result = resolve_identity_reference_call(self.session, "image.edit", args)
+        self.assertEqual((action, result["reference_ids"], result["reference_roles"]),
+                         ("image.edit", ["base-face"], ["identity"]))
+        with_pose = {**args, "reference_indices": [1], "reference_roles": ["pose", "outfit"]}
+        action, result = resolve_identity_reference_call(self.session, "image.edit", with_pose)
+        self.assertEqual((action, result["reference_indices"], result["reference_ids"], result["reference_roles"]),
+                         ("image.edit", [1], ["base-face"], ["pose", "identity"]))
+        opted_out = {**args, "use_identity_reference": False}
+        self.assertEqual(resolve_identity_reference_call(self.session, "image.edit", opted_out),
+                         ("image.generate", {"prompt": "黑色西装自拍", "use_identity_reference": False}))
+        self.session.prepared["native_input"].text = "今天的穿搭不要换，拍一张自拍"
+        _, unchanged = resolve_identity_reference_call(self.session, "image.edit", args)
+        self.assertEqual(unchanged["reference_ids"], [daily_id, "base-face"])
+
     def test_opt_out_with_selected_identity_is_rejected_before_upload(self):
         with self.assertRaises(TaskError) as error:
             resolve_identity_reference_call(self.session, "image.edit", {

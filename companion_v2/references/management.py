@@ -39,6 +39,7 @@ from companion_v2.references.daily_outfit import (
     DAILY_OUTFIT_IMAGE_PREFIX,
     list_daily_outfit_records,
     load_daily_outfit_record,
+    outfit_local_date,
 )
 from companion_v2.references.models import (
     MAX_ASSET_BYTES,
@@ -445,7 +446,8 @@ class ReferenceMaterialManagement:
         except (TaskError, KeyError, TypeError, ValueError):
             pass
         try:
-            return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
+            return outfit_local_date(getattr(application, "daily_outfit", None), context, at,
+                                     fallback_timezone=timezone_name)
         except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
             return at.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
 

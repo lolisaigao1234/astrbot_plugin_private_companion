@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from companion_v2.conversation.media.output_settings import effective_settings
+from companion_v2.references.daily_outfit import outfit_local_date
+from companion_v2.references.prompts import requests_outfit_change
 from .usage import TokenUsageTracker, tracked_text_chat
 
 _TURN = ContextVar("image_enrichment_turn", default=None)
@@ -137,15 +139,20 @@ async def collect_fields(registry, invocation, request, session, *, guard):
             fields["current_state"] = {key: values[key] for key in (
                 "location", "mood", "energy", "busy", "presence", "sleep", "environment_feeling", "outfit") if values.get(key) is not None}
         guard()
+    if prepared and requests_outfit_change(original):
+        fields.get("role_profile", {}).pop("clothing", None)
+        fields.get("current_state", {}).pop("outfit", None)
+        return fields
     references = getattr(registry.application, "references", None)
     if references is not None:
-        from zoneinfo import ZoneInfo
         name = getattr(messages, "timezone_name", None) or "Asia/Shanghai"
         settings = getattr(registry.application, "perception_settings", None)
         if settings is not None:
             name = settings.capture(context, at)["settings"].get("calendar_timezone") or name
         guard()
-        material = references.prompt_material(context, local_date=at.astimezone(ZoneInfo(name)).date().isoformat())
+        local_date = outfit_local_date(getattr(registry.application, "daily_outfit", None), context, at,
+                                       fallback_timezone=name)
+        material = references.prompt_material(context, local_date=local_date)
         fields["current_outfit"] = material.get("daily_outfit")
         fields["available_outfits"] = material.get("wardrobe")
         guard()

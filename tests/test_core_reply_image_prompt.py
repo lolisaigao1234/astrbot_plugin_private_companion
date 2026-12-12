@@ -12,7 +12,7 @@ from astrbot.core.provider.entities import ProviderRequest
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
-                                                  inject_core_image_prompt)
+                                                  inject_core_image_prompt, resolve_identity_reference_call)
 from astrbot_host.core_reply_image_prompt import (append_image_scene_context,
                                                   image_scene_context_requested,
                                                   prepare_image_scene_context,
@@ -305,6 +305,49 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         saved = dump_messages_with_checkpoints([Message(role="user", content=content)])
         self.assertNotIn("new-face", json.dumps(saved, ensure_ascii=False))
         self.assertIn("来张自拍看看", json.dumps(saved, ensure_ascii=False))
+
+    async def test_explicit_change_skips_daily_outfit_for_one_portrait_but_keeps_identity(self):
+        material = self.references.prompt_material.return_value
+        photo = {"id": "wardrobe-outfit:12345678:2026-10-20:12345678", "roles": ["outfit"]}
+        material["daily_outfit_photo"] = {"id": photo["id"], "local_date": "2026-10-20"}
+        material["references"].insert(0, photo)
+        material["daily_outfit"]["asset_id"] = "beige-shirt"
+        material["references"].append({"id": "beige-shirt", "roles": ["outfit"], "label": "米色家居服"})
+        material["wardrobe"]["items"] = [{"name": "米色家居服"}]
+        self.prepared["native_input"].text = "这次换上蓝色连衣裙，拍一张自拍"
+        self.inject()
+        stable = self.request.system_prompt
+        prepare_native_host_request(NS(), self.event, self.request)
+        await inject_core_reply_perception_context(self.event, self.request)
+        current = self.payload()["image_reference_material"]
+        self.assertEqual([item["id"] for item in current["references"]], ["role-face"])
+        self.assertNotIn("daily_outfit_photo", current)
+        self.assertNotIn("米色家居服", json.dumps(current, ensure_ascii=False))
+        material["daily_outfit"]["asset_id"] = "role-face"
+        material["references"].pop()
+        material["references"][-1]["roles"].append("outfit")
+        self.inject()
+        await inject_core_reply_perception_context(self.event, self.request)
+        face, = self.payload()["image_reference_material"]["references"]
+        self.assertEqual((face["id"], face["roles"]), ("role-face", ["identity"]))
+        self.session.catalog = lambda: self.offered
+        action, call = resolve_identity_reference_call(self.session, "image.edit", {
+            "prompt": "蓝色连衣裙自拍", "reference_indices": [],
+            "reference_ids": ["role-face"], "reference_roles": ["outfit"]})
+        self.assertEqual((action, call["reference_ids"], call["reference_roles"]),
+                         ("image.edit", ["role-face"], ["identity"]))
+        for text in ("换掉今天的穿搭再拍一张", "把衣服换成粉色再自拍", "换一身居家服拍张自拍"):
+            self.prepared["native_input"].text = text
+            self.inject()
+            await inject_core_reply_perception_context(self.event, self.request)
+            self.assertNotIn("daily_outfit_photo", self.payload()["image_reference_material"])
+        for text in ("看看今天的穿搭", "不要换装，换个背景拍自拍", "我换上了蓝色连衣裙，你呢？",
+                     "只把背景换成蓝色，保留衣服"):
+            self.prepared["native_input"].text = text
+            self.inject()
+            await inject_core_reply_perception_context(self.event, self.request)
+            self.assertEqual(self.payload()["image_reference_material"], material)
+            self.assertEqual(self.request.system_prompt, stable)
 
     def test_generate_only_provider_does_not_offer_unavailable_edit_or_reference_tools(self):
         self.inject(offered=self.offered[:2])
