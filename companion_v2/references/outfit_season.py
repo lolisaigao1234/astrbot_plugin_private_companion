@@ -6,7 +6,7 @@ import re
 from .models import WardrobeItem
 
 
-_HALLOWEEN = re.compile(r"万圣|萬聖|\bhalloween\b", re.IGNORECASE | re.ASCII)
+_HALLOWEEN = re.compile(r"万圣|萬聖|(?<![a-z0-9])halloween(?![a-z0-9])", re.IGNORECASE | re.ASCII)
 
 
 def has_halloween_marker(*fields: str) -> bool:

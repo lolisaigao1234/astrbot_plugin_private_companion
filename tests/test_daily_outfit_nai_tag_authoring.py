@@ -271,12 +271,13 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_daily_authors_cannot_add_halloween_outside_the_role_local_october(self):
         for port, output, strategy, fallback in (
             (_nai_port_stub(), "1girl, solo, full body, HaLLoWeEn, black dress, witch hat", "llm_tag", "fallback_tag"),
+            (_nai_port_stub(), "1girl, solo, full body, a_halloween_hat, black dress", "llm_tag", "fallback_tag"),
             (_online_natural_port_stub(), "A portrait in a Halloween costume with a black dress and a witch hat.",
              "llm_natural", "compact_natural"),
         ):
             for day, expected in (("2026-10-01", strategy), ("2026-10-31", strategy),
                                   ("2026-11-01", fallback), ("2026-12-11", fallback)):
-                with self.subTest(day=day, route=strategy):
+                with self.subTest(day=day, route=strategy, output=output):
                     seen = []
 
                     def author(*, user_payload, **kwargs):
