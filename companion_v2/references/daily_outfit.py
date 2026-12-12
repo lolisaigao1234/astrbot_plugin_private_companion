@@ -275,11 +275,17 @@ class DailyOutfitPhotos:
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()
 
-    def _current_choice(self, owner, day, wardrobe_options):
-        if wardrobe_options is None:
-            return None
-        item = self.app.references.assets.daily_outfit_item(owner, day.isoformat())
-        return _choice_key(owner, day, item)
+    def _matches_wardrobe(self, context, day, photo):
+        references = self.app.references
+        if references.wardrobe_prompt_options(context) is None:
+            if photo.get("wardrobe_choice") is not None:
+                return False
+            if "wardrobe_used" in photo:
+                return photo["wardrobe_used"] is False
+            # An unmarked legacy photo can never override a saved choice.
+        owner = references.owner(context)
+        item = references.assets.daily_outfit_item(owner, day.isoformat())
+        return photo.get("wardrobe_choice") == _choice_key(owner, day, item)
 
     def _read(self, key):
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?", (key,))
@@ -317,8 +323,7 @@ class DailyOutfitPhotos:
                 or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
-        choice = self._current_choice(owner, day, self.app.references.wardrobe_prompt_options(context))
-        if photo.get("wardrobe_choice") != choice:
+        if not self._matches_wardrobe(context, day, photo):
             return None
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
         if image_id in hidden_album_ids(self.runtime, context):
@@ -520,13 +525,13 @@ class DailyOutfitPhotos:
             "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
             authored.mode, authored.backend, authored.strategy, len(prompt),
         )
-        references = self.app.references
+        wardrobe_source = {"wardrobe_used": bool(material["wardrobe"])}
+        if choice is not None:
+            wardrobe_source["wardrobe_choice"] = choice
 
         def check_outfit():
             today, _, _ = self._day(context, self.app.now())
-            options = references.wardrobe_prompt_options(context)
-            current = self._current_choice(references.owner(context), today, options)
-            if today != day or current != choice or (material["wardrobe"] and options is None):
+            if today != day or not self._matches_wardrobe(context, today, wardrobe_source):
                 raise TaskError("daily_outfit_superseded", "the outfit changed before image submission")
 
         # Check once after authoring and again at each actual backend submission.
@@ -571,6 +576,7 @@ class DailyOutfitPhotos:
             run.validate()
             run.record_operation(result.operation_id)
             photo = {
+                **wardrobe_source,
                 "marker": marker.decode("ascii"), "content_hash": image.descriptor.content_hash,
                 "created_at": stamp(self.app.now()), "weather": material["weather"],
                 "activities": [item["activity"] for item in material["agenda"]],
@@ -579,15 +585,12 @@ class DailyOutfitPhotos:
                 "size_bytes": image.descriptor.byte_count,
                 "generation_prompt": generation_prompt or {"positive": prompt, "negative": ""},
             }
-            if choice is not None:
-                photo["wardrobe_choice"] = choice
-            current = self._current_choice(references.owner(context), day, references.wardrobe_prompt_options(context))
-            if choice != current:
+            if not self._matches_wardrobe(context, day, photo):
                 # A late result goes directly to the album, leaving the current photo in place.
                 archived = photo
             else:
                 archived = self._read(key).get("photo")
-                if not isinstance(archived, dict) or archived.get("wardrobe_choice") == choice:
+                if not isinstance(archived, dict) or self._matches_wardrobe(context, day, archived):
                     archived = None
                 self._write(connection, key, {"task_id": spec.task_id, "photo": photo})
             archived_hash = archived.get("content_hash") if archived else None

@@ -404,15 +404,24 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
 
         app, context, manager, (_, coat) = await self.outfit_role()
         at = self.clock.now()
-        manager.select_daily_outfit(self.core, context, coat, at=at)
         owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
         target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
-        owner.write(target, fields, changes={"wardrobe.prompt_enabled": False}, reset=(),
+        owner.write(target, fields, changes={"wardrobe.tendency": "米白针织开衫"}, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=at)
         app.daily_outfit.request(context)
         await self.until(lambda: not app.daily_outfit.workers)
+        old = app.daily_outfit.share_photo(context, at)
+        self.assertIn("米白针织开衫", old["generation_prompt"]["positive"])
+        choice = manager.select_daily_outfit(self.core, context, coat, at=at)
+        owner.write(target, fields, changes={"wardrobe.prompt_enabled": False}, reset=(),
+                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        self.assertIsNone(app.daily_outfit.share_photo(context, at))
+        self.assertNotIn("daily_outfit_photo", app.references.prompt_material(context, local_date=choice["local_date"]))
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="without-wardrobe")
+        await self.until(lambda: not app.daily_outfit.workers)
         status = manager.daily_outfit_photo(self.core, context, at=at)
         self.assertIn("photo", status)
+        self.assertNotIn("米白针织开衫", status["photo"]["generation_prompt"]["positive"])
         self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], status["photo"]["image_id"])
         owner.write(target, fields, changes={"wardrobe.prompt_enabled": True}, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=at)
