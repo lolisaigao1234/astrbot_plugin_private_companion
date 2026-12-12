@@ -314,6 +314,19 @@ class WardrobeCommandTests(WardrobeFixture, TelegramHostFixture, unittest.Isolat
         await self.command(12, "陪伴 衣柜新增 外套")
         self.assertEqual(self.inventory()["wardrobe_counts"]["active"], 1)
 
+    async def test_two_queued_choices_follow_send_time_even_when_processed_later(self):
+        self.configure(configuration, enabled=True, daily_outfit_enabled=True)
+        coat = self.register(1, "风衣")
+        shirt = self.register(2, "衬衫")
+        first = await self.event_for(19, "陪伴 今天换上 风衣")
+        self.clock.advance(timedelta(seconds=1))
+        second = await self.event_for(20, "陪伴 今天换上 衬衫")
+        self.clock.advance(timedelta(seconds=10))
+        for event, item in ((first, coat), (second, shirt)):
+            event.created_at = self.clock.now().timestamp()
+            await self.plugin.receive_companion_message(event)
+            self.assertEqual(self.inventory()["daily_outfit"]["item_id"], item["item_id"])
+
     async def test_delayed_first_delivery_cannot_overwrite_a_newer_choice(self):
         self.configure(configuration, enabled=True, daily_outfit_enabled=True)
         self.register(1, "风衣")

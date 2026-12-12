@@ -1240,7 +1240,9 @@ class ReferenceMaterialManagement:
                 "SELECT created_at FROM wardrobe_daily_outfits WHERE owner_key=? AND local_date=?", (owner, local_date))
             if previous and datetime.fromisoformat(previous["created_at"]) > requested_at:
                 raise TaskError("wardrobe_choice_stale", "a newer outfit has already been chosen")
-        selected = self.repository.select_daily_item(owner, local_date, item_id, created_at=at)
+        # Compare chat commands by authenticated send time, even when both were queued.
+        selected = self.repository.select_daily_item(owner, local_date, item_id,
+                                                     created_at=min(at, requested_at) if requested_at else at)
         return {"local_date": local_date, "item_id": selected.item_id, "name": selected.name,
                 "asset_id": selected.asset_id, "revision": selected.revision}
 
