@@ -30,7 +30,7 @@ from companion_v2.storage.generated_album import album_filename, hidden_album_id
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
 from .models import MAX_ASSET_BYTES, ReferenceRole
-from .outfit_season import has_halloween_marker
+from .outfit_season import allows_daily_outfit, has_halloween_marker
 from .prompt_authoring import author_daily_outfit_prompt
 from .prompts import selected_outfit_text
 
@@ -481,7 +481,9 @@ class DailyOutfitPhotos:
         references = self.app.references
         wardrobe_options = references.wardrobe_prompt_options(context)
         if wardrobe_options is not None:
-            wardrobe = {"preferences": wardrobe_options["tendency"][:500]}
+            preference = wardrobe_options["tendency"][:500].strip()
+            if preference and allows_daily_outfit(day.isoformat(), preference):
+                wardrobe["preferences"] = preference
             selected, automatic = references.assets.daily_outfit_selection(references.owner(context), day.isoformat())
             if selected:
                 details = selected.description[:400]

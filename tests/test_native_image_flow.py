@@ -399,22 +399,32 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         with self.assertRaises(TaskError):
             app.references.read_asset(context, photo_id)
 
-    async def test_new_generic_photo_is_current_only_while_wardrobe_prompts_are_disabled(self):
+    async def test_photos_follow_actual_wardrobe_input_when_prompts_are_toggled(self):
         from companion_v2.references import wardrobe
 
         app, context, manager, (_, coat) = await self.outfit_role()
         at = self.clock.now()
         owner = wardrobe.WardrobeConfigurationOwner(self.runtime)
         target, fields = app.wardrobe_settings.target(context), wardrobe.configuration_fields()
-        owner.write(target, fields, changes={"wardrobe.tendency": "米白针织开衫"}, reset=(),
-                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+
+        def configure(changes):
+            owner.write(target, fields, changes=changes, reset=(),
+                        expected_revision=owner.read(target, fields).revision, observed_at=at)
+
         app.daily_outfit.request(context)
+        await self.until(lambda: not app.daily_outfit.workers)
+        generic = app.daily_outfit.share_photo(context, at)
+        configure({"wardrobe.prompt_enabled": False})
+        self.assertEqual(app.daily_outfit.share_photo(context, at), generic)
+        self.assertIn("daily_outfit_photo", app.references.prompt_material(context, local_date=generic["local_date"]))
+
+        configure({"wardrobe.prompt_enabled": True, "wardrobe.tendency": "米白针织开衫"})
+        manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="with-preferences")
         await self.until(lambda: not app.daily_outfit.workers)
         old = app.daily_outfit.share_photo(context, at)
         self.assertIn("米白针织开衫", old["generation_prompt"]["positive"])
         choice = manager.select_daily_outfit(self.core, context, coat, at=at)
-        owner.write(target, fields, changes={"wardrobe.prompt_enabled": False}, reset=(),
-                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        configure({"wardrobe.prompt_enabled": False})
         self.assertIsNone(app.daily_outfit.share_photo(context, at))
         self.assertNotIn("daily_outfit_photo", app.references.prompt_material(context, local_date=choice["local_date"]))
         manager.generate_daily_outfit_photo(self.core, context, at=at, operation_key="without-wardrobe")
@@ -423,8 +433,7 @@ class NativeImageFlowTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertIn("photo", status)
         self.assertNotIn("米白针织开衫", status["photo"]["generation_prompt"]["positive"])
         self.assertEqual(app.daily_outfit.share_photo(context, at)["image_id"], status["photo"]["image_id"])
-        owner.write(target, fields, changes={"wardrobe.prompt_enabled": True}, reset=(),
-                    expected_revision=owner.read(target, fields).revision, observed_at=at)
+        configure({"wardrobe.prompt_enabled": True})
         self.assertIsNone(app.daily_outfit.share_photo(context, at))
 
     async def test_switch_after_identity_fetch_stops_the_outfit_before_paid_dispatch(self):
