@@ -21,7 +21,7 @@ from companion_v2.conversation.voice_reply import (
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_dispatch import active_core_runner
-from .core_reply_voice import observe_core_voice_response
+from .core_reply_voice import _breeze_body_cues, observe_core_voice_response, remember_core_voice_instructions
 
 
 def is_text_only_request(text, *, turn_intent_bundle=None):
@@ -109,7 +109,8 @@ async def _repair(event, runner, response, *, segmented=True):
     core["_voice_authoring_attempted_response"] = response
     raw_draft = getattr(response, "completion_text", "") or ""
     singsing = bool(core["prepared"].get("voice_singsing_enabled"))
-    draft, _ = separate_spoken(raw_draft, policy, singsing=singsing)
+    draft, _ = separate_spoken(raw_draft, policy, singsing=singsing,
+                               body_cues=_breeze_body_cues(core["prepared"]))
     # Native send tools deliver their own MessageChain directly, bypassing
     # event.send's text splitter. Keep that completed tool message together.
     parts = _reply_parts(core if segmented else {}, draft)
@@ -142,6 +143,12 @@ async def _repair(event, runner, response, *, segmented=True):
                 core["prepared"].get("voice_provider_instruction", "")) if part))),
         Message(role="user", content=json.dumps({"segments": [
             {"index": index, "text": part.strip()} for index, part in enumerate(parts, 1)]}, ensure_ascii=False))]
+    # AstrBot 4.30 initializes _message_parts/_message_indices lazily outside reset();
+    # ensure they exist before invoking _iter_llm_responses directly during authoring.
+    if not hasattr(runner, "_message_parts"):
+        runner._message_parts = []
+    if not hasattr(runner, "_message_indices"):
+        runner._message_indices = {}
     iterator = runner._iter_llm_responses(include_model=False)
     try:
         authored = None
@@ -212,6 +219,9 @@ def bind_core_voice_authoring(event, runner):
     async def responses(*args, **kwargs):
         try:
             async for response in original(*args, **kwargs):
+                # 最早能拿到原始模型文本的必经点：先把 <pc_instr> 收进回合缓存，
+                # 后面任何交付链过滤器（含第三方插件）把标签清掉也不影响引擎取说明。
+                remember_core_voice_instructions(event, getattr(response, "completion_text", "") or "")
                 if (getattr(response, "role", None) == "assistant" and not getattr(response, "is_chunk", False)
                         and not getattr(response, "tools_call_name", ())):
                     if _should_repair(core, response):

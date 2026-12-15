@@ -6,6 +6,7 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
+from companion_v2.role_work.state.watchdog import combined_health_stats
 
 from .configuration import GROUP, PURPOSES, target_for
 from .preferences import ContactPreferences
@@ -37,7 +38,9 @@ class ContactManagement:
         snapshot = require(self.app.configuration.read(operator, target=target_for(self.context),
                                                         group_id=GROUP, observed_at=now))
         settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-        preferences = ContactPreferences(snapshot, settings, now)
+        from .contact_pause import current as contact_agreement
+        preferences = ContactPreferences(snapshot, settings, now, paused_by_agreement=contact_agreement(
+            self.app.runtime, self.context, now) is not None)
         access = self.app.proactive.preferences.read(self.context, observed_at=now)
         text_access = self.app.tasks.identity.authorize(self.context.actor, scope=self.context.scope,
                                                          capability="text", observed_at=now)
@@ -56,7 +59,9 @@ class ContactManagement:
             "effective": {"allowed": allowed, "reason": reason,
                 "automatic_allowed": automatic_reason is None, "automatic_reason": automatic_reason,
                 "model_registered": registered, "readonly_fields": []},
-            "purposes": purposes, "host_state": self.app.state}
+            "purposes": purposes, "host_state": self.app.state,
+            "driver_health": self.app.driver_health(now=now),
+            "watchdog_stats": combined_health_stats(self.app, self.context, now=now)}
 
     @outcome
     def status(self, operator):

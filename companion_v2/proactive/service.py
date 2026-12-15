@@ -73,7 +73,8 @@ from .news_events import SOURCE_OWNER as NEWS_SOURCE_OWNER, news_provenance
 from .planner import ProactivePlanner
 from .preferences import ProactivePreferences
 from .prompts import (_recent_timing, contact_output, dedup_guidance, history_round_groups, local_time_fields,
-                      news_presentation_instruction, prompt_sections, request_for)
+                      news_presentation_instruction, normalize_contact_decision_data, parse_contact_json_object,
+                      prompt_sections, request_for)
 from .staged_prompts import plan_output, plan_request_for, write_output, write_request_for
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER, attribution_suffix
 from .reminder_events import reminder_voice_marker
@@ -1651,7 +1652,8 @@ class ProactiveContacts:
             return None
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if (reminder_marker is None or reminder_marker["kind"] != "reminder_due") and foreground_busy(self.runtime, job.context):
+        if ((reminder_marker is None or reminder_marker["kind"] != "reminder_due")
+                and foreground_busy(self.runtime, job.context, at=at)):
             return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
@@ -2126,8 +2128,11 @@ class ProactiveContacts:
                 if completion.draft is None:
                     raise ValueError("contact generation requires a final decision or body")
                 try:
-                    decision_data = (write_output(completion.draft.text, job.plan["decision_confidence"])
-                        if job.plan is not None else json.loads(completion.draft.text))
+                    decision_data = (
+                        write_output(completion.draft.text, job.plan["decision_confidence"])
+                        if job.plan is not None
+                        else parse_contact_json_object(completion.draft.text, required_keys=("decision", "text"))
+                    )
                 except json.JSONDecodeError as error:
                     # A model that answers prose instead of the sealed JSON contract
                     # used to raise here, which the supervisor could only report as
@@ -2151,12 +2156,14 @@ class ProactiveContacts:
             alert_material = json.loads(alert_records[0].payload) if alert_records else None
             body, reaction_intent = contact_output(json.dumps(decision_data, ensure_ascii=False),
                                                     official_alert=alert_material)
+            decision_data = normalize_contact_decision_data(decision_data)
             if body is not None and job.diagnostic_image_intent is not None:
                 reaction_intent = job.diagnostic_image_intent
             if body is not None:
                 body = strip_voice_markup(strip_internal_expression_protocol(body))
             model_skip_reason = decision_data.get("skip_reason") if decision_data["decision"] == "skip" else None
-            decision_confidence = float(decision_data.get("decision_confidence", 1.0))
+            raw_confidence = decision_data.get("decision_confidence")
+            decision_confidence = 1.0 if raw_confidence is None else float(raw_confidence)
             confidence_skip = body is not None and decision_confidence < preferences.values["silence_min_confidence"]
             if confidence_skip:
                 body, reaction_intent = None, None
@@ -3380,7 +3387,7 @@ class ProactiveContacts:
         administrator_test = data.get("administrator_test") is True
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
-            if foreground_busy(self.runtime, request.context):
+            if foreground_busy(self.runtime, request.context, at=at):
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],

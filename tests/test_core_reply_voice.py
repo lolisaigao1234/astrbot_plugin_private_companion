@@ -616,6 +616,154 @@ class NativeVoiceDecorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.chain[1].text, "晚安，睡吧")
 
 
+class BreezeStreamedVoiceTests(unittest.IsolatedAsyncioTestCase):
+    """Breeze cues outside <pc_tts> leave the text without desyncing the voice spans."""
+
+    MID_CUE = "<pc_instr>语气轻快</pc_instr>\n今天下班了。[叹气]<pc_tts>好累呀[叹气]</pc_tts>"
+    BETWEEN = "<pc_instr>语气轻快</pc_instr>\n<pc_tts>第一句</pc_tts>[叹气]<pc_tts>第二句</pc_tts>"
+
+    def turn(self, *, streaming_mode="buffered", segment_mode="whole", breeze=True, rules_enabled=True):
+        event = FakeEvent()
+        event.get_platform_name = lambda: "telegram"
+        spoken = []
+
+        async def renderer(_context, text, **_options):
+            spoken.append(str(text))
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        prepared = {"context": object(), "event_id": "breeze", "event_ref": "breeze", "channel": "private",
+                    "segmentation_settings": {
+                        **asdict(SegmentationPolicy(threshold=200, streaming_mode=streaming_mode,
+                                                    rules_enabled=rules_enabled)),
+                        "part_gap_mode": "fixed", "part_gap_ms": 0},
+                    "voice_reply_policy": VoiceReplyPolicy(generation_mode="model_tag", trigger_mode="always",
+                                                           segment_mode=segment_mode),
+                    "voice_provider_is_breeze": breeze}
+        prepare_core_reply_event(event, prepared, authorize=_allow,
+                                 prepare_send=_production_prepare_send(event, renderer))
+        prepare_core_reply_segmentation(event)
+        activate_core_reply_delivery_guard(event)
+        return event, spoken
+
+    def delivered(self, event):
+        text = "".join(part.text for message in event.sent for part in message.chain if isinstance(part, Plain))
+        records = [part for message in event.sent for part in message.chain if isinstance(part, Record)]
+        return text, records
+
+    async def stream(self, event, raw):
+        from astrbot_host.core_reply_segmentation import send_managed_core_stream
+
+        async def chunks():
+            yield MessageChain(chain=[Plain(raw)])
+
+        await send_managed_core_stream(event, chunks())
+
+    async def decorate_and_send(self, event, raw):
+        from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
+        from astrbot_host.core_reply_segmentation import prepare_core_result_decoration
+
+        response = LLMResponse(role="assistant", completion_text=raw,
+                               result_chain=MessageChain(chain=[Plain(raw)]))
+        observe_core_voice_response(event, response)
+        result = MessageEventResult(chain=list(response.result_chain.chain))
+        result.result_content_type = ResultContentType.LLM_RESULT
+        event.get_result = lambda: result
+        prepare_core_result_decoration(event)
+        await event.send(MessageChain(chain=list(result.chain)))
+
+    async def test_mid_segment_body_cues_keep_voice_on_both_delivery_paths(self):
+        for path in ("stream", "decorate_and_send"):
+            for raw, text, speech in ((self.MID_CUE, "今天下班了。好累呀", ["好累呀[叹气]"]),
+                                      (self.BETWEEN, "第一句第二句", None)):
+                with self.subTest(path=path, raw=raw):
+                    event, spoken = self.turn()
+                    await getattr(self, path)(event, raw)
+                    delivered, records = self.delivered(event)
+                    self.assertEqual(delivered, text)
+                    self.assertTrue(records)
+                    if speech is not None:
+                        self.assertEqual(spoken, speech)
+                    else:
+                        joined = "".join(spoken)
+                        self.assertIn("第一句", joined)
+                        self.assertIn("第二句", joined)
+                    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                    self.assertNotIn("no_authored_speech",
+                                     [note.get("state") for note in core.get("_voice_reply_diagnostics", ())])
+
+    async def test_incremental_breeze_turn_is_buffered(self):
+        from astrbot_host.core_reply_segmentation import core_stream_requires_buffering
+
+        event, spoken = self.turn(streaming_mode="incremental", segment_mode="each")
+        self.assertTrue(core_stream_requires_buffering(event))
+        await self.stream(event, "<pc_instr>语气轻快</pc_instr>\n<pc_tts>今天下班了，好累呀[叹气]</pc_tts>")
+        delivered, records = self.delivered(event)
+        self.assertEqual(delivered, "今天下班了，好累呀")
+        self.assertTrue(records)
+        self.assertEqual(spoken, ["今天下班了，好累呀[叹气]"])
+
+    async def test_repaired_voice_plan_matches_breeze_stripped_text(self):
+        """_repair builds the 4th _voice_authored plan; it must see the Breeze-stripped draft too."""
+        import json
+        from astrbot_host.core_reply_segmentation import send_managed_core_stream
+        from astrbot_host.core_reply_voice_authoring import bind_core_voice_authoring
+
+        class RepairRunner:
+            """Answers the repair request by speaking each requested segment verbatim."""
+
+            def __init__(self, raw):
+                self.raw = raw
+                self.req = NS()
+                self.run_context = NS(messages=[])
+                self.streaming = False
+
+            async def _iter_llm_responses_with_fallback(self, *_args, **_kwargs):
+                yield LLMResponse(role="assistant", completion_text=self.raw,
+                                  result_chain=MessageChain(chain=[Plain(self.raw)]))
+
+            async def _iter_llm_responses(self, *, include_model=True):
+                request = json.loads(self.run_context.messages[-1].content)
+                yield LLMResponse(role="assistant", completion_text=json.dumps({"segments": [
+                    {"index": seg["index"], "speech": seg["text"]} for seg in request["segments"]]},
+                    ensure_ascii=False))
+
+        for raw, text in (("<pc_instr>语气轻快</pc_instr>\n今天下班了。[叹气]好累呀。", "今天下班了。好累呀。"),
+                          ("<pc_instr>语气轻快</pc_instr>\n[叹气]好累呀。", "好累呀。")):
+            for path in ("stream", "decorate"):
+                with self.subTest(raw=raw, path=path):
+                    event, spoken = self.turn(rules_enabled=False)
+                    runner = RepairRunner(raw)
+                    bind_core_voice_authoring(event, runner)
+                    responses = [item async for item in runner._iter_llm_responses_with_fallback()]
+                    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                    self.assertEqual(core["_voice_authoring_repair"]["state"], "authored")
+                    if path == "stream":
+                        async def chunks():
+                            yield MessageChain(chain=[Plain(raw)])
+                        await send_managed_core_stream(event, chunks())
+                    else:
+                        from astrbot.core.message.message_event_result import (
+                            MessageEventResult, ResultContentType)
+                        from astrbot_host.core_reply_segmentation import prepare_core_result_decoration
+                        result = MessageEventResult(chain=list(responses[0].result_chain.chain))
+                        result.result_content_type = ResultContentType.LLM_RESULT
+                        event.get_result = lambda: result
+                        prepare_core_result_decoration(event)
+                        await event.send(MessageChain(chain=list(result.chain)))
+                    delivered, records = self.delivered(event)
+                    self.assertEqual(delivered, text)
+                    self.assertTrue(records)
+                    self.assertEqual(spoken, [text])
+                    self.assertNotIn("no_authored_speech",
+                                     [note.get("state") for note in core.get("_voice_reply_diagnostics", ())])
+
+    def test_incremental_non_breeze_turn_stays_incremental(self):
+        from astrbot_host.core_reply_segmentation import core_stream_requires_buffering
+
+        event, _ = self.turn(streaming_mode="incremental", segment_mode="each", breeze=False)
+        self.assertFalse(core_stream_requires_buffering(event))
+
+
 class FakeDelivery:
     def __init__(self):
         self.released = []
@@ -648,3 +796,31 @@ def _production_prepare_send(event, renderer):
             event, current, message, segment_index=segment_index)
 
     return prepare
+
+
+class SynthesizeChunksEmptyRecordsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthesize_chunks_empty_without_errors_does_not_raise_index_error(self):
+        from unittest.mock import AsyncMock, patch
+        from astrbot_host.core_reply_voice import _synthesize_chunks
+
+        policy = VoiceReplyPolicy(generation_mode="model_tag", trigger_mode="always", segment_mode="whole")
+        report: dict = {}
+        with patch(
+            "astrbot_host.core_reply_voice._render_chunk_with_retry",
+            new=AsyncMock(return_value=([], "zh")),
+        ):
+            records, lang = await _synthesize_chunks(
+                NS(),
+                None,
+                ["第一句", "第二句"],
+                policy,
+                kind="private",
+                singing=False,
+                renderer=AsyncMock(),
+                segment_index=0,
+                segment_count=1,
+                whole=True,
+                report=report,
+            )
+        self.assertEqual(records, [])
+        self.assertEqual(lang, "zh")

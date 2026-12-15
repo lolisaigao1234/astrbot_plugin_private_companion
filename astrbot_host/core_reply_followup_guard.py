@@ -269,22 +269,29 @@ def _event_stopped_or_suppressed(event: Any) -> bool:
 
 def _default_active_runners() -> Mapping[str, Any] | None:
     try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
+        from .astrbot_compat import active_host_runners
     except Exception:
         return None
-    return _ACTIVE_AGENT_RUNNERS if isinstance(_ACTIVE_AGENT_RUNNERS, Mapping) else None
+    return active_host_runners()
 
 
 def _default_host_serializes_media() -> bool:
     """Whether AstrBot core natively defers media follow-ups in arrival order."""
+    import importlib
+
     try:
-        from astrbot.core.pipeline.process_stage import follow_up
+        follow_up = importlib.import_module("astrbot.core.pipeline.process_stage.follow_up")
     except Exception:
         return False
-    return (
-        callable(getattr(follow_up, "extract_plain_steering_text", None))
-        and hasattr(follow_up, "_FOLLOW_UP_ORDER_STATE")
-    )
+    if not hasattr(follow_up, "_FOLLOW_UP_ORDER_STATE"):
+        return False
+    if callable(getattr(follow_up, "extract_plain_steering_text", None)):
+        return True
+    try:
+        mention_render = importlib.import_module("astrbot.core.message.mention_render")
+    except Exception:
+        return False
+    return callable(getattr(mention_render, "extract_plain_steering_text", None))
 
 
 def runner_can_capture_followup(
@@ -296,13 +303,15 @@ def runner_can_capture_followup(
     """Mirror AstrBot ``try_capture_follow_up`` eligibility without mutating state."""
     if runner is None or not sender_id:
         return False
-    done_check = getattr(runner, "done", None)
-    if callable(done_check):
+    done_attr = getattr(runner, "done", None)
+    if callable(done_attr):
         try:
-            if done_check():
+            if done_attr():
                 return False
         except Exception:
             pass
+    elif isinstance(done_attr, bool) and done_attr:
+        return False
     stop_check = getattr(runner, "_is_stop_requested", None)
     if callable(stop_check):
         try:
@@ -310,9 +319,17 @@ def runner_can_capture_followup(
                 return False
         except Exception:
             pass
+    if (
+        getattr(runner, "cancellation_requested", False)
+        or getattr(runner, "_cancel_requested", False)
+        or getattr(runner, "_stop_task", None) is not None
+    ):
+        return False
     run_context = getattr(runner, "run_context", None)
     context = getattr(run_context, "context", None)
     runner_event = getattr(context, "event", None)
+    if runner_event is None:
+        runner_event = getattr(getattr(runner, "input", None), "event", None)
     if runner_event is None or runner_event is exclude_event:
         return False
     active_sender_id = event_sender_id(runner_event)
@@ -326,6 +343,24 @@ def runner_can_capture_followup(
         except Exception:
             pass
     return True
+
+
+def _runner_event(runner: Any) -> Any:
+    event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
+    return event if event is not None else getattr(getattr(runner, "input", None), "event", None)
+
+
+def _private_output_interrupted(event: Any) -> bool:
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA, private_reply_interrupt_pending
+
+    getter = getattr(event, "get_extra", None)
+    try:
+        state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    except Exception:
+        return False
+    return isinstance(state, Mapping) and bool(
+        state.get("reply_interrupted") or private_reply_interrupt_pending(state)
+    )
 
 
 @dataclass
@@ -367,6 +402,7 @@ class CoreReplyFollowUpGuard:
         clock: Callable[[], float] = time.monotonic,
         active_runners_getter: Callable[[], Mapping[str, Any] | None] = _default_active_runners,
         host_serializes_media: bool | Callable[[], bool] | None = None,
+        host_context: Any = None,
     ) -> None:
         if type(wait_timeout_seconds) not in (int, float) or wait_timeout_seconds <= 0:
             raise ValueError("follow-up media wait timeout must be positive")
@@ -376,6 +412,7 @@ class CoreReplyFollowUpGuard:
         self._host_poll_interval_seconds = float(host_poll_interval_seconds)
         self._clock = clock
         self._active_runners_getter = active_runners_getter
+        self._host_context = host_context
         if host_serializes_media is None:
             self._host_serializes_media_getter = (
                 _default_host_serializes_media
@@ -490,16 +527,42 @@ class CoreReplyFollowUpGuard:
         *,
         exclude_event: Any = None,
     ) -> bool:
+        agent = getattr(self._host_context, "agent", None)
+        runtimes = getattr(agent, "_runtimes", None)
+        runtime = runtimes.get("astrbot") if isinstance(runtimes, Mapping) else None
+        active_turn = getattr(runtime, "active_turn", None)
         try:
-            runners = self._active_runners_getter()
+            if callable(active_turn):
+                turn = active_turn(umo)
+                runner = getattr(getattr(turn, "session", None), "_runner", None)
+                execution = getattr(getattr(runner, "run_context", None), "context", None)
+                if getattr(execution, "event", None) is not getattr(getattr(turn, "input", None), "event", None):
+                    return False
+            else:
+                runners = self._active_runners_getter()
+                runner = runners.get(umo) if isinstance(runners, Mapping) else None
         except Exception:
             return False
-        if not isinstance(runners, Mapping):
-            return False
         return runner_can_capture_followup(
-            runners.get(umo),
+            runner,
             sender_id,
             exclude_event=exclude_event,
+        )
+
+    def _has_interrupted_private_turn(self, umo, sender_id, event, other_turns) -> bool:
+        if any(_private_output_interrupted(turn.event) for turn in other_turns):
+            return True
+        try:
+            if self._active_runners_getter is _default_active_runners and self._host_context is not None:
+                from .astrbot_compat import active_host_runners
+                runners = active_host_runners(self._host_context)
+            else:
+                runners = self._active_runners_getter()
+            runner = runners.get(umo) if isinstance(runners, Mapping) else None
+        except Exception:
+            return False
+        return runner_can_capture_followup(runner, sender_id, exclude_event=event) and (
+            _private_output_interrupted(_runner_event(runner))
         )
 
     def has_active_turn(self, event: Any) -> bool:
@@ -701,32 +764,33 @@ class CoreReplyFollowUpGuard:
             }
 
         current_task = self._current_task()
-        if self._host_serializes_media():
-            had_active = self._has_live_host_runner(umo, sender_id, exclude_event=event)
+        key = (umo, sender_id)
+        self._prune_finished(key, self._keys.get(key))
+        state = self._keys.get(key)
+        other_turns = self._other_active_turns(state, event=event, current_task=current_task)
+        protect_delivery = channel == "private" and self._has_interrupted_private_turn(
+            umo, sender_id, event, other_turns,
+        )
+        serialize_behind_active = is_media or protect_delivery
+        host_live = self._has_live_host_runner(umo, sender_id, exclude_event=event)
+        if self._host_serializes_media() and not protect_delivery:
             self._attach_done_callback(event, current_task, on_turn_done)
             return {
                 "waited": False,
                 "waited_ms": 0,
                 "reason": "host_serialized",
                 "media_kinds": media_kinds,
-                "had_active_turn": had_active,
+                "had_active_turn": host_live,
             }
 
-        key = (umo, sender_id)
-        state = self._keys.get(key)
-        self._prune_finished(key, state)
-        state = self._keys.get(key)
-
         has_queued = bool(state is not None and state.waiters)
-        other_turns = self._other_active_turns(state, event=event, current_task=current_task)
-        host_live = self._has_live_host_runner(umo, sender_id, exclude_event=event)
         has_unstarted_media = any(
             turn.is_media and not turn.started and not turn.finished
             for turn in other_turns
         )
         should_wait = (
             (has_queued or bool(other_turns) or host_live)
-            if is_media
+            if serialize_behind_active
             else (has_queued or has_unstarted_media)
         )
 
@@ -758,7 +822,12 @@ class CoreReplyFollowUpGuard:
             media_kinds=media_kinds,
         )
         state.waiters.append(waiter)
-        if is_media:
+        if protect_delivery:
+            logger.info(
+                "[CompanionV2] 前一轮的私聊分段发送已被打断，追发将独立进入核心管线 event_ref=%s",
+                event_ref or "unknown",
+            )
+        elif is_media:
             logger.info(
                 "[CompanionV2] 媒体追发等待前序核心回复结束 event_ref=%s channel=%s "
                 "media_kinds=%s active_turns=%d host_runner=%s queued_ahead=%d",
@@ -802,7 +871,7 @@ class CoreReplyFollowUpGuard:
                 )
                 host_live = False
                 if is_head:
-                    if is_media:
+                    if serialize_behind_active:
                         host_live = self._has_live_host_runner(
                             umo,
                             sender_id,
@@ -822,10 +891,24 @@ class CoreReplyFollowUpGuard:
 
                 remaining = deadline - self._clock()
                 if remaining <= 0:
-                    reason = "timeout"
-                    break
+                    interrupted_private_turn = protect_delivery and self._has_interrupted_private_turn(
+                        umo, sender_id, event, other_turns,
+                    )
+                    if not interrupted_private_turn:
+                        reason = "timeout"
+                        break
+                    # Releasing into a live interrupted runner would let the host
+                    # consume the follow-up while that runner can no longer send it.
+                    if reason == "serialized":
+                        logger.warning(
+                            "[CompanionV2] 私聊分段通道仍在收尾，继续保护追发回复 event_ref=%s waited_ms=%d",
+                            event_ref or "unknown",
+                            round(max(0.0, self._clock() - started_at) * 1000),
+                        )
+                        reason = "interrupted_output_wait"
+                    remaining = 1.0
 
-                if is_media and is_head and not other_turns and host_live:
+                if serialize_behind_active and is_head and not other_turns and host_live:
                     step_timeout = min(remaining, self._host_poll_interval_seconds)
                 else:
                     step_timeout = remaining

@@ -13,10 +13,17 @@ from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor, call_local_llm_tool
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from mcp.types import CallToolResult
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_call_local_llm_tool,
+    import_function_tool_executor,
+)
+
+FunctionToolExecutor = import_function_tool_executor()
+call_local_llm_tool = import_call_local_llm_tool()
 
 try:  # google-genai 由宿主提供；缺依赖时该用例跳过而不是假装通过。
     from google.genai import types as genai_types
@@ -64,7 +71,7 @@ class CoreReplyToolFixture(ExternalFixture):
         self.authorize_result = Outcome.success(True)
         self.native_event, self.request = self.prepare()
 
-    def prepare(self, event_id="native-event"):
+    def prepare(self, event_id="native-event", *, native_input=None):
         event = FakeEvent()
 
         async def authorize(_prepared):
@@ -72,6 +79,8 @@ class CoreReplyToolFixture(ExternalFixture):
             return self.authorize_result
 
         prepared = {"context": self.context, "event_id": event_id}
+        if native_input is not None:
+            prepared["native_input"] = native_input
         prepare_core_reply_event(event, prepared, authorize=authorize)
         request = NS(func_tool=None, system_prompt="original persona")
         inject_core_reply_tools(event, request, application=self.app)
@@ -139,9 +148,8 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         wrapper = NS(context=NS(event=event))
         step, dispatch = object(), object()
         runner = NS(run_context=wrapper, step=step, _handle_function_tools=dispatch)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
-        self.assertIsNone(observe_core_tool_dispatch_begin(event, wrapper))
+        with bind_active_core_runner(event, wrapper, runner):
+            self.assertIsNone(observe_core_tool_dispatch_begin(event, wrapper))
         self.assertIs(runner.step, step)
         self.assertIs(runner._handle_function_tools, dispatch)
         self.assertIsNone(event.get_extra(CORE_TOOL_DISPATCH_EXTRA))
@@ -159,6 +167,21 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
                                                          "changes": {"body": "饭后出去"}}, "edit-memo")
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
+
+    async def test_native_contact_agreement_replays_without_reapplying_cancelled_pause(self):
+        self.grant(self.important, SCOPE, "proactive.contact")
+        self.app.proactive = NS(preferences=object())
+        original = NS(event_id="recording", text="我去录音，等我找你", at=self.tasks.now())
+        event, request = self.prepare(original.event_id, native_input=original)
+
+        async def call(action):
+            return await self.call_native("pause_proactive_contact", {"action": action}, action, request, event)
+
+        created = await call("until_message")
+        self.assertEqual(created["payload"]["agreement"]["mode"], "until_message")
+        self.assertEqual((await call("cancel"))["effect"], "committed")
+        self.assertTrue((await call("until_message"))["replayed"])
+        self.assertIsNone((await call("status"))["payload"]["agreement"])
 
     async def test_native_state_review_set_replays_and_status_reads_latest_appointment(self):
         service = StateMaintenance(self.runtime)
@@ -431,11 +454,10 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
 
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, req, wrapper, FunctionToolExecutor(), Hooks(), tool_schema_mode=schema_mode)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         self.assertEqual([m for m in wrapper.messages if getattr(m, "tool_calls", None)], [])
-        for _ in range(2):
-            _responses = [item async for item in runner.step()]
+        with bind_active_core_runner(event, wrapper, runner):
+            for _ in range(2):
+                _responses = [item async for item in runner.step()]
         self.assertTrue(runner.done())
         self.assertEqual(len(self.extension_calls), 1)
         self.assertEqual(self.extension_calls[0].tool_call_id, expected_id)

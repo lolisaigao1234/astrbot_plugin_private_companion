@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import is_dataclass
 from inspect import isawaitable
 import json
@@ -30,6 +32,135 @@ _QQ_PACE_PLATFORMS = frozenset({"aiocqhttp", "qq_official", "qq_official_webhook
 # Inter-part pause around QQ Record sends (across both single-send splits and
 # separate RespondStage event.send() calls) to avoid 0ms anti-flood rejections.
 QQ_RECORD_PART_PACE_SECONDS = 0.65
+_IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
+    "_companion_v2_in_managed_core_delivery", default=None
+)
+
+
+@contextmanager
+def managed_core_delivery(event: Any):
+    """Mark the current async task context as actively delivering *event*'s core reply."""
+    token = _IN_MANAGED_CORE_DELIVERY.set(event)
+    try:
+        yield
+    finally:
+        _IN_MANAGED_CORE_DELIVERY.reset(token)
+
+
+def is_managed_core_delivery_active(event: Any) -> bool:
+    """Return True when the current async task is delivering a managed core stream part."""
+    return event is not None and _IN_MANAGED_CORE_DELIVERY.get() is event
+
+
+def is_core_delivery_guard_active(event: Any, state: Mapping[str, Any] | None = None) -> bool:
+    """Return True only when *event* is delivering its final/managed core reply.
+
+    External tool sends invoked while a tool batch is active (or while a lazy
+    agent stream is still running tools) must bypass core reply segmentation,
+    voice synthesis, presentation and tracking, taking the ``external_tool_send``
+    path instead.
+    """
+    from .core_reply_tool_dispatch import is_core_tool_batch_active
+
+    if is_core_tool_batch_active(event):
+        return False
+    if is_managed_core_delivery_active(event):
+        return True
+    if state is None:
+        getter = getattr(event, "get_extra", None)
+        extra = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        state = extra if isinstance(extra, Mapping) else None
+    return bool(isinstance(state, Mapping) and state.get("delivery_guard_active"))
+
+
+_DEFINITE_REJECTION_CLASS_NAMES = frozenset({
+    "ActionFailed",
+    "BadRequest",
+    "Forbidden",
+    "Unauthorized",
+    "PermissionDenied",
+    "NotFound",
+    "InvalidRequestError",
+})
+_DEFINITE_REJECTION_TASK_CODES = frozenset({
+    "core_reply_platform_unavailable",
+    "core_reply_tool_target_changed",
+    "core_reply_text_removed",
+    "group_participation_skipped",
+    "group_image_review_blocked",
+})
+_INDETERMINATE_ERROR_CLASS_NAMES = frozenset({
+    "NetworkError",
+    "TimingError",
+    "TimeoutError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ServerDisconnectedError",
+    "ClientConnectionError",
+    "RemoteProtocolError",
+})
+
+
+def _http_status_rejection(holder: Any) -> bool | None:
+    for attr in ("status_code", "status"):
+        code = getattr(holder, attr, None)
+        if type(code) is int:
+            if 400 <= code < 500 and code != 408:
+                return True
+            if code >= 500 or code == 408:
+                return False
+    return None
+
+
+def is_definite_platform_rejection(error: BaseException, *, event: Any = None, chain: Any = None) -> bool:
+    """Return True only when the platform confirmed the send was NOT delivered.
+
+    Indeterminate transport or lifecycle errors stay ``send_unknown``. A Telegram
+    refusal is definite only for a single Bot API call (see ``_telegram_refusal``):
+    ``send_by_session`` may already have shown earlier components or text chunks.
+    """
+    if not isinstance(error, Exception):
+        return False
+    if isinstance(error, TaskError):
+        return error.code in _DEFINITE_REJECTION_TASK_CODES
+    if getattr(getattr(event, "platform_meta", None), "name", None) == "telegram":
+        # telegram.error.BadRequest inherits NetworkError: decide before the name sets.
+        if chain is None:
+            return False
+        try:
+            from companion_v2.adapters.astrbot.platform_sender import _telegram_refusal
+            return bool(_telegram_refusal(error, chain))
+        except Exception:
+            return False
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return False
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    if mro_names & _INDETERMINATE_ERROR_CLASS_NAMES:
+        return False
+    result = getattr(error, "result", None)
+    if "ActionFailed" in mro_names:
+        if not isinstance(result, Mapping):
+            return True
+        status = str(result.get("status", "") or "").strip().lower()
+        if status == "failed":
+            return True
+        if not status and result.get("retcode") not in (None, 0):
+            return True
+    if isinstance(result, Mapping):
+        status = str(result.get("status", "") or "").strip().lower()
+        if status == "failed" and result.get("retcode") not in (None, 0):
+            return True
+    for holder in (error, getattr(error, "response", None)):
+        if holder is None:
+            continue
+        verdict = _http_status_rejection(holder)
+        if verdict is not None:
+            return verdict
+    if isinstance(error, PermissionError):
+        return True
+    return bool(mro_names & _DEFINITE_REJECTION_CLASS_NAMES)
 
 
 def _is_silent_send_denial(error: BaseException) -> bool:
@@ -301,11 +432,8 @@ def _invoke_event_runner_abort(event: Any) -> bool:
         pass
 
     try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        umo = getattr(event, "unified_msg_origin", None)
-        runner = _ACTIVE_AGENT_RUNNERS.get(umo) if umo else None
-        runner_event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
-        if runner is not None and runner_event is event:
+        from .astrbot_compat import find_active_runners_for_event
+        for runner in find_active_runners_for_event(event):
             if _cancel_runner_object(runner, event):
                 invoked = True
     except Exception:
@@ -594,19 +722,23 @@ def _private_interrupt_mode(state: Mapping) -> str:
     return "text_only"
 
 
-def private_reply_interrupted(state, *, has_media: bool = False):
+def private_reply_interrupt_pending(state, *, has_media: bool = False) -> bool:
     mode = _private_interrupt_mode(state)
     if mode == "off":
         return False
     if mode == "text_only" and has_media:
         return False
     signal = state.get("_private_input_signal")
-    if signal is None or not signal.is_set():
+    return signal is not None and signal.is_set()
+
+
+def private_reply_interrupted(state, *, has_media: bool = False):
+    if not private_reply_interrupt_pending(state, has_media=has_media):
         return False
     if not state.get("reply_interrupted"):
         state["reply_interrupted"] = True
         logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s mode=%s",
-                    state["prepared"].get("event_ref"), state["send_returns"], mode)
+                    state["prepared"].get("event_ref"), state["send_returns"], _private_interrupt_mode(state))
         _keep_confirmed_reply_history(state)
     return True
 
@@ -786,7 +918,13 @@ def prepare_core_reply_event(
             observe_core_behavior_delivery(event, part, "started")
             try:
                 send_result = await state["_original_send"](wire, *args, **kwargs)
-            except BaseException:
+            except BaseException as error:
+                if is_definite_platform_rejection(error, event=event, chain=wire):
+                    release_pending_voice_claim(event)
+                    state["send_failed"] += 1
+                    notify_delivery("failed")
+                    observe_core_behavior_delivery(event, part, "failed")
+                    raise
                 state["send_unknown"] += 1
                 notify_delivery("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
@@ -823,7 +961,7 @@ def prepare_core_reply_event(
                 message = strip_internal_expression_message(message)
                 if message is None:
                     return None
-            if not state.get("delivery_guard_active"):
+            if not is_core_delivery_guard_active(event, state):
                 external_meta = getattr(message, "_companion_generated_image_meta", None)
                 from .core_reply_presentation import strip_internal_expression_message
                 message = strip_internal_expression_message(message)
@@ -928,7 +1066,13 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire, *args, **kwargs)
-                except BaseException:
+                except BaseException as error:
+                    if is_definite_platform_rejection(error, event=event, chain=wire):
+                        release_pending_voice_claim(event)
+                        state["send_failed"] += 1
+                        notify_delivery("failed")
+                        observe_core_behavior_delivery(event, part, "failed")
+                        raise
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
@@ -1007,7 +1151,10 @@ def prepare_core_reply_event(
         async def guarded_streaming(*args: Any, **kwargs: Any) -> Any:
             # AstrBot skips result decorators for an active stream with no chain.
             # Its own streaming result therefore activates the send check here.
-            if not state.get("delivery_guard_active") and not is_core_reply_stream(event):
+            from .core_reply_tool_dispatch import is_core_tool_batch_active
+
+            if (is_core_tool_batch_active(event)
+                    or (not state.get("delivery_guard_active") and not is_core_reply_stream(event))):
                 ext_args = list(args)
                 ext_kwargs = dict(kwargs)
                 ext_stream = ext_args[0] if ext_args else ext_kwargs.get("generator")
@@ -1040,10 +1187,10 @@ def prepare_core_reply_event(
                 restore_core_reply_event(event)
                 return None
             state["_presence_stream_active"] = True
-            state["delivery_guard_active"] = True
             attempts_before = state["send_attempts"]
             returned_before = state["send_returns"]
             unknown_before = state["send_unknown"]
+            failed_before = state["send_failed"]
             chunks = []
             stream_started = False
             original_args = list(args)
@@ -1055,6 +1202,11 @@ def prepare_core_reply_event(
                 strip_internal_expression_stream,
             )
             managed_core_stream = hasattr(stream, "__aiter__") and uses_managed_core_stream(event)
+            # Do not flip delivery_guard_active before iterating a managed core
+            # stream's lazy generator: tool calls inside the generator invoke
+            # event.send() on the same event and must take external_tool_send.
+            if not managed_core_stream:
+                state["delivery_guard_active"] = True
             presentation = core_reply_presentation(event)
             platform_getter = getattr(event, "get_platform_name", None)
             platform = (platform_getter() if callable(platform_getter)
@@ -1119,11 +1271,18 @@ def prepare_core_reply_event(
                     else:
                         with presented_stream(prepared_stream):
                             result = await state["_original_send_streaming"](*original_args, **original_kwargs)
-                except BaseException:
+                except BaseException as error:
                     if (stream_started and state["send_unknown"] == unknown_before
                             and not state.get("denial_notified")):
-                        state["send_unknown"] += 1
-                        notify_delivery("unknown")
+                        # A per-segment send below may already have classified this refusal.
+                        if state["send_failed"] > failed_before:
+                            pass
+                        elif is_definite_platform_rejection(error, event=event):
+                            state["send_failed"] += 1
+                            notify_delivery("failed")
+                        else:
+                            state["send_unknown"] += 1
+                            notify_delivery("unknown")
                     raise
                 if stream_started and state["send_returns"] == returned_before:
                     state["send_returns"] += 1
@@ -1436,6 +1595,7 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
         state["_stable_prompt_instruction"] = instruction
     req.system_prompt = system_prompt
     from .core_reply_voice import (
+        breeze_format_reminder,
         prepare_core_reply_voice,
         static_voice_provider_instruction,
         static_voice_reply_policy,
@@ -1457,4 +1617,9 @@ def inject_core_reply_prompt(event: Any, req: Any) -> None:
     notes = state.setdefault("_turn_notes", {})
     if isinstance(notes, dict):
         notes["voice"] = voice_turn_note(prepared)
+        # Breeze model-tag 回合把硬格式 reminder 贴进本轮用户尾注（不进 system prompt，
+        # 因此 sys_hash 不变）；非 Breeze / 非语音回合这里一个字都不加。
+        reminder = breeze_format_reminder(prepared)
+        if reminder:
+            notes["voice"] = "\n".join(part for part in (notes["voice"], reminder) if part)
     prepare_core_reply_voice(event)

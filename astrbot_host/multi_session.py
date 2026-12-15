@@ -1,7 +1,7 @@
 """One application serving private owners and independently authorized groups."""
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -448,9 +448,19 @@ class MultiPrivateBridge(NativePrivateBridge):
                 raise TaskError("host_client_mismatch", "private host account changed during persona lookup")
             self.client(scope)
             recipients = AudienceRef(scope, (actor.subject,))
-            from .core_reply_forwards import combine_text_and_forward_summary, get_parsed_forwards
+            from .core_reply_forwards import (
+                combine_text_and_forward_summary, component_kind, get_parsed_forwards,
+                top_level_forward_components,
+            )
             text = combine_text_and_forward_summary(
                 self._core_reply_non_forward_text(event, parts=parts), get_parsed_forwards(event))
+            media_counts = ()
+            if not text.strip():
+                counts = Counter(component_kind(part)
+                                 for part in (parts if parts is not None else getattr(message, "message", ())))
+                counts["Forward"] = len(top_level_forward_components(event))
+                media_counts = tuple((kind, counts[kind])
+                                     for kind in ("Image", "Record", "Video", "File", "Forward") if counts[kind])
             if telegram:
                 text = telegram.quote_availability(text)
                 if telegram.forward_origin:
@@ -460,6 +470,7 @@ class MultiPrivateBridge(NativePrivateBridge):
                 text, at, role, instruction,
                 quotes=(telegram.quote,) if telegram and telegram.quote else (),
                 forward_origin=telegram.forward_origin if telegram else "",
+                observation_media_counts=media_counts,
             ))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
@@ -2046,8 +2057,11 @@ class MultiHostSession:
                                     "[CompanionV2][media] stage=gate media=voice state=suppressed reason=%s tier=%s",
                                     gate.reason, gate.tier,
                                 )
-                from .fish_audio import provider_direction
+                from .fish_audio import provider_direction, provider_is_breeze
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
+                # 可见正文的清洗按本轮真实 Provider 走：只有 Breeze 认那 34 个中文标签。
+                voice_provider_is_breeze = await provider_is_breeze(
+                    self.bridge.context, voice_policy, event.unified_msg_origin, channel)
                 if configured_voice_policy is None:
                     configured_voice_direction = ""
                 elif voice_policy == configured_voice_policy:
@@ -2130,6 +2144,7 @@ class MultiHostSession:
                     "voice_multimodal_gate": voice_multimodal_gate,
                     "multimodal_gate_engine": multimodal_gate_engine,
                     "voice_provider_instruction": voice_direction,
+                    "voice_provider_is_breeze": voice_provider_is_breeze,
                     "reaction_reply_enabled": reaction_reply_enabled,
                     "laya_turn_bundle": laya_turn_bundle,
                     **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),

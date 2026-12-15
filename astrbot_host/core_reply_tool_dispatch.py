@@ -1,16 +1,24 @@
 """Bind native tool dispatch independently of optional usage statistics."""
 
 import asyncio
+from contextlib import aclosing
 import logging
 import time
 
 from .core_reply_turn_gate import (
-    begin_core_reply_tool_batch, discard_skipped_core_reply, restore_core_turn_text,
+    _is_steering_interrupt, begin_core_reply_tool_batch, discard_skipped_core_reply, restore_core_turn_text,
 )
 
 
 CORE_TOOL_DISPATCH_EXTRA = "_companion_v2_core_tool_dispatch"
 logger = logging.getLogger(__name__)
+
+
+def is_core_tool_batch_active(event) -> bool:
+    """Return True while the native runner is executing a tool-call batch on *event*."""
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_TOOL_DISPATCH_EXTRA) if callable(getter) else None
+    return isinstance(state, dict) and bool(state.get("batch_active"))
 
 
 def active_core_runner(event, run_context):
@@ -21,13 +29,12 @@ def active_core_runner(event, run_context):
             and getattr(getattr(run_context, "context", None), "event", None) is event
         )
 
-    try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        runner = _ACTIVE_AGENT_RUNNERS.get(event.unified_msg_origin)
+    from .astrbot_compat import active_host_runners
+    registry = active_host_runners()
+    if registry is not None:
+        runner = registry.get(event.unified_msg_origin)
         if _matches(runner):
             return runner
-    except (ImportError, AttributeError):
-        pass
 
     ctx = getattr(run_context, "context", None)
     runner = getattr(getattr(getattr(ctx, "_output_turn", None), "session", None), "_runner", None)
@@ -67,7 +74,7 @@ def restore_core_tool_dispatch(event, run_context=None):
     state["restored"] = True
 
 
-def observe_core_tool_dispatch_begin(event, run_context):
+def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
     """Capture authentic call IDs at the SDK dispatch point, before execution."""
     from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection, watch_core_reply_connection
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -81,6 +88,8 @@ def observe_core_tool_dispatch_begin(event, run_context):
     state = event.get_extra(CORE_TOOL_DISPATCH_EXTRA)
     if isinstance(state, dict) and state.get("restored") is False:
         if state["runner"] is runner and state["run_context"] is run_context:
+            if on_failure is not None:
+                state["on_failure"] = on_failure
             return state
         # The previous runner's done hook can no longer find its methods once
         # this event points at the new dispatch.
@@ -89,8 +98,11 @@ def observe_core_tool_dispatch_begin(event, run_context):
     if not callable(original_tools) or not callable(original_step):
         return None
     state = {"runner": runner, "run_context": run_context, "methods": {}, "finished": [],
-             "restored": False, "batch_active": False, "silent_pending": False}
+             "on_failure": on_failure,
+             "restored": False, "batch_active": False, "silent_pending": False,
+             "deferred_append_follow_ups": False}
     original_consume = getattr(runner, "_consume_follow_up_notice", None)
+    original_append_follow_ups = getattr(runner, "_append_pending_follow_ups", None)
     original_prepare = getattr(runner, "prepare_tool_result", None)
     batch_calls = {}
 
@@ -134,6 +146,16 @@ def observe_core_tool_dispatch_begin(event, run_context):
         if state["batch_active"] or state["silent_pending"]:
             return ""
         return original_consume()
+
+    async def append_pending_follow_ups(*args, **kwargs):
+        # AstrBot 4.30+: pause async follow-up consumption during a tool batch
+        # or after a listening decision declines this turn.
+        if state["silent_pending"]:
+            return None
+        if state["batch_active"]:
+            state["deferred_append_follow_ups"] = True
+            return None
+        return await original_append_follow_ups(*args, **kwargs)
 
     def cleanup_dispatch():
         # Cancellation or a failed done hook can bypass the normal close sequence.
@@ -180,6 +202,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
             logger.warning("[CompanionV2] 核心工具调用绑定暂不可用 error_type=%s", type(error).__name__)
         blocks = None
         state["batch_active"] = True
+        state["deferred_append_follow_ups"] = False
         try:
             async for item in original_tools(*args, **kwargs):
                 assert_core_reply_connection(event)
@@ -200,6 +223,7 @@ def observe_core_tool_dispatch_begin(event, run_context):
                 assert_core_reply_connection(event)
             if discard_skipped_core_reply(event):
                 state["silent_pending"] = True
+                state["deferred_append_follow_ups"] = False
                 state["budget_max"] = getattr(runner, "_step_budget_max", None)
                 state["tool_set"] = runner.req.func_tool
                 # The native step still has to append this batch to both histories.
@@ -214,6 +238,9 @@ def observe_core_tool_dispatch_begin(event, run_context):
                         last.content += notice
                     else:
                         last.content = [*(last.content or ()), TextPart(text=notice)]
+            elif state.get("deferred_append_follow_ups") and callable(original_append_follow_ups):
+                state["deferred_append_follow_ups"] = False
+                await original_append_follow_ups()
         except (asyncio.CancelledError, GeneratorExit):
             cleanup_dispatch()
             raise
@@ -256,12 +283,42 @@ def observe_core_tool_dispatch_begin(event, run_context):
         runner._transition_state(AgentState.DONE)
         runner.stats.end_time = time.time()
         try:
-            await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
+            if not getattr(runner, "_done_hook_called", False):
+                if hasattr(runner, "_done_hook_called"):
+                    runner._done_hook_called = True
+                await runner.agent_hooks.on_agent_done(run_context, runner.final_llm_resp)
         except Exception:
             logger.exception("[CompanionV2] 群聊旁听结束回调失败")
         finally:
             cleanup_dispatch()
         logger.info("[CompanionV2] 群聊旁听已静默结束原生 Agent")
+
+    def observe_failure():
+        callback = state.pop("on_failure", None)
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.debug("[CompanionV2] 核心回复失败观察未能登记", exc_info=True)
+
+    # The first step is already running when on_agent_begin installs this
+    # observer. The iterator is entered later and yields only the final error
+    # after the host has exhausted provider fallbacks.
+    original_fallback = getattr(runner, "_iter_llm_responses_with_fallback", None)
+
+    async def observed_fallback(*args, **kwargs):
+        try:
+            async with aclosing(original_fallback(*args, **kwargs)) as responses:
+                async for response in responses:
+                    if getattr(response, "role", None) == "err" and not getattr(response, "is_chunk", False):
+                        observe_failure()
+                    yield response
+        except Exception as error:
+            # AstrBot's steering preemption restarts the step with the follow-up;
+            # the turn is still alive, so it is not a reply failure.
+            if not _is_steering_interrupt(error):
+                observe_failure()
+            raise
 
     async def observed_step(*args, **kwargs):
         failed = False
@@ -274,8 +331,10 @@ def observe_core_tool_dispatch_begin(event, run_context):
                     yield item
             if state["silent_pending"]:
                 await complete_skipped_turn()
-        except BaseException:
+        except BaseException as error:
             failed = True
+            if isinstance(error, Exception) and not _is_steering_interrupt(error):
+                observe_failure()
             cleanup_dispatch()
             raise
         finally:
@@ -294,8 +353,12 @@ def observe_core_tool_dispatch_begin(event, run_context):
     event.set_extra(CORE_TOOL_DISPATCH_EXTRA, state)
     try:
         wrappers = [("_handle_function_tools", bound_tools), ("step", observed_step)]
+        if callable(original_fallback):
+            wrappers.append(("_iter_llm_responses_with_fallback", observed_fallback))
         if callable(original_consume):
             wrappers.append(("_consume_follow_up_notice", consume_follow_up))
+        if callable(original_append_follow_ups):
+            wrappers.append(("_append_pending_follow_ups", append_pending_follow_ups))
         if callable(original_prepare):
             wrappers.append(("prepare_tool_result", prepare_tool_result))
         for name, wrapper in wrappers:

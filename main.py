@@ -36,6 +36,12 @@ from .astrbot_host.import_lifecycle import activate_plugin_imports, retire_plugi
 _PLUGIN_ROOT = str(Path(__file__).resolve().parent)
 _CORE_PATH_INSERTED = activate_plugin_imports(_PLUGIN_ROOT, __name__)
 
+# 宿主的 Provider 管理器可能早于插件 initialize() 就按配置里已保存的
+# breezeblue_tts_api 实例化 Provider（页面访问时的 ensure 只是兜底），所以模块导入
+# 阶段就补注册一次；pytest 没有宿主包时返回 "unavailable"，无任何副作用。
+from .astrbot_host.breeze_provider import ensure_breeze_provider
+ensure_breeze_provider(logger)
+
 from .astrbot_host.multi_controller import AstrBotMultiController
 from .astrbot_host.conversation_reset import install_native_reset_marker
 from .astrbot_host.core_reply_presence import gate_telegram_private_typing
@@ -561,7 +567,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     def _core_reply_followup_guard(self):
         guard = getattr(self, "_core_followup_guard", None)
         if guard is None:
-            guard = CoreReplyFollowUpGuard()
+            guard = CoreReplyFollowUpGuard(host_context=getattr(self, "context", None))
             self._core_followup_guard = guard
         return guard
 
@@ -2057,16 +2063,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         config_getter = getattr(native, "get_config", None)
         if not all(callable(method) for method in (getter, all_providers, config_getter)):
             return
-        try:
-            from astrbot.core.astr_main_agent import _provider_supports_modality
-        except ModuleNotFoundError as error:
-            if error.name != "astrbot.core.astr_main_agent":
-                raise
-
-            def _provider_supports_modality(provider, modality):
-                config = getattr(provider, "provider_config", None)
-                modalities = config.get("modalities") if isinstance(config, Mapping) else None
-                return not modalities or isinstance(modalities, list) and modality in modalities
+        from .astrbot_host.astrbot_compat import (
+            fallback_chat_provider_ids,
+            provider_supports_modality,
+        )
 
         selected = event.get_extra("selected_provider")
         current = getter(selected) if isinstance(selected, str) and selected else None
@@ -2074,19 +2074,18 @@ class PrivateCompanionV2StagingPlugin(Star):
             resolver = getattr(native, "get_using_provider_async", None)
             if callable(resolver):
                 current = await resolver(umo=getattr(event, "unified_msg_origin", None))
-        if current is not None and _provider_supports_modality(current, "image"):
+        if current is not None and provider_supports_modality(current, "image"):
             return
         host_config = config_getter(umo=getattr(event, "unified_msg_origin", None))
+        host_config = host_config if isinstance(host_config, Mapping) else {}
         provider_settings = host_config.get("provider_settings", {})
-        agent_settings = host_config.get("agent_runner", {}).get("config", {})
-        model_settings = agent_settings.get("model", {})
-        preferred = provider_settings.get("default_image_caption_provider_id", "")
-        fallbacks = model_settings.get("fallback_provider_ids", ())
+        preferred = provider_settings.get("default_image_caption_provider_id", "") if isinstance(provider_settings, Mapping) else ""
+        _, fallbacks = fallback_chat_provider_ids(host_config)
         candidate_ids = (preferred, *(fallbacks if isinstance(fallbacks, (list, tuple)) else ()))
         loaded = all_providers()
         for provider_id in candidate_ids:
             candidate = getter(provider_id) if isinstance(provider_id, str) and provider_id else None
-            if candidate is not None and candidate in loaded and _provider_supports_modality(candidate, "image"):
+            if candidate is not None and candidate in loaded and provider_supports_modality(candidate, "image"):
                 event.set_extra("selected_provider", provider_id)
                 logger.info("[CompanionV2] 本轮视频切换到视觉模型 event_ref=%s provider=%s",
                             prepared.get("event_ref"), provider_id)
@@ -2641,7 +2640,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         # the point where withheld text goes back before the tool runs. Neither
         # install raises; a host that cannot host the gate keeps today's delivery,
         # and the send-side net still applies.
-        observe_core_tool_dispatch_begin(event, run_context)
+        observe_core_tool_dispatch_begin(event, run_context, on_failure=lambda: self._observe_core_failure(event))
         install_core_reply_turn(event, run_context)
         # Outside the turn gate on purpose: a turn V2 declined has no gate, and it
         # is the turn where the model can still ask for a tool this request never
@@ -2688,7 +2687,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
             await clear_pre_reply_reaction(event, reason="recall_aborted")
             unregister_active_core_reply(event)
-        self._observe_core_phase(prepared, "completed" if getattr(response, "role", None) == "assistant" else "failed")
+        if getattr(response, "role", None) == "assistant":
+            self._observe_core_phase(prepared, "completed")
+        else:
+            self._observe_core_failure(event)
         # Empty/error results can end the runner without a final send hook.
         # A subsequent native delivery reopens the observation phase itself.
         finish_core_reply_tracking(event, log_completion=False)
@@ -2804,11 +2806,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         await close_core_reply_turn(event)
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(state, dict):
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            runner_error = getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR"
+            if runner_error:
+                self._observe_core_failure(event)
             if not state.get("delivery_guard_active"):
-                getter = getattr(event, "get_result", None)
-                result = getter() if callable(getter) else None
-                if getattr(getattr(result, "result_content_type", None), "name", None) == "AGENT_RUNNER_ERROR":
-                    self._observe_core_phase(state.get("prepared"), "failed")
+                if runner_error:
                     restore_core_tool_dispatch(event)
                     finish_core_reply_tracking(event)
                     finish_core_reply_telemetry(event, delivery=state)
@@ -2922,6 +2926,16 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 pass
 
+    def _observe_core_failure(self, event):
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        prepared = state.get("prepared") if isinstance(state, dict) else None
+        if not isinstance(prepared, dict) or state.get("_generation_failure_observed"):
+            return
+        state["_generation_failure_observed"] = True
+        self._observe_core_phase(prepared, "failed")
+        logger.info("[CompanionV2] AstrBot 核心回复阶段结束 event_ref=%s generation_state=failed",
+                    prepared.get("event_ref", "unknown"))
+
     def _finalize_trailing_user_feedback(self, prepared_meta, trailing_meta):
         """Finalize deferred style/sticker feedback post-LLM.
 
@@ -3021,6 +3035,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             raw_text = orig_completion or "".join(
                 part.text for part in chain_parts if type(getattr(part, "text", None)) is str
             )
+            # 兜底收割：即使 provider 包装器没装上（非语音策略或第三方改动链路），
+            # 这里也先把 <pc_instr> 收进回合缓存，再把标签从可见文本里剥掉。
+            from .astrbot_host.core_reply_voice import remember_core_voice_instructions
+            remember_core_voice_instructions(event, raw_text)
             _, trailing_meta = extract_trailing_meta(raw_text)
             state_pre = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             if isinstance(state_pre, dict):
@@ -3134,112 +3152,122 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:
-        from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
+        async def _run_cleanup(label: str, action) -> None:
+            try:
+                outcome = action()
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception as error:
+                logger.warning("[CompanionV2] %s停机清理失败 error_type=%s", label, type(error).__name__)
 
-        if getattr(self, "_dsh_tasks", None) is not None:
-            await self._dsh_tasks.close()
-            self._dsh_tasks = None
-        await cancel_all_pre_reply_reactions()
+        async def _cancel_task(label: str, attr: str) -> None:
+            task = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is None or task.done():
+                return
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as error:
+                logger.warning("[CompanionV2] %s停机清理失败 error_type=%s", label, type(error).__name__)
+
+        dsh_tasks = getattr(self, "_dsh_tasks", None)
+        self._dsh_tasks = None
+        if dsh_tasks is not None:
+            await _run_cleanup("DSH 后台任务", dsh_tasks.close)
+
+        async def _cancel_pre_reply() -> None:
+            from .astrbot_host.qq_pre_reply_reaction import cancel_all_pre_reply_reactions
+            await cancel_all_pre_reply_reactions()
+
+        await _run_cleanup("QQ 预回复表情", _cancel_pre_reply)
+
         notices = tuple(getattr(self, "_silent_core_notices", ()))
-        for notice in notices:
-            notice.cancel()
         if notices:
-            await asyncio.gather(*notices, return_exceptions=True)
+            async def _cancel_notices() -> None:
+                for notice in notices:
+                    notice.cancel()
+                await asyncio.gather(*notices, return_exceptions=True)
+
+            await _run_cleanup("静默核心通知", _cancel_notices)
+
         extension_api = getattr(self, "extension_api", None)
         close_memory = getattr(extension_api, "close_memory_providers", None)
         if callable(close_memory):
-            close_memory()
+            await _run_cleanup("外部记忆提供方", close_memory)
+
         debounce_manager = getattr(self, "_private_debounce", None)
         if debounce_manager is not None:
-            try:
-                await debounce_manager.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 私聊防抖停机清理失败 error_type=%s", type(error).__name__)
+            await _run_cleanup("私聊防抖", debounce_manager.close)
+
         group_debounce_manager = getattr(self, "_group_debounce", None)
         if group_debounce_manager is not None:
-            try:
-                await group_debounce_manager.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 群聊防抖停机清理失败 error_type=%s", type(error).__name__)
+            await _run_cleanup("群聊防抖", group_debounce_manager.close)
+
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:
-            try:
-                followup_guard.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 核心追发媒体保护停机清理失败 error_type=%s", type(error).__name__)
-        settings_task = getattr(self, "_session_settings_warm_task", None)
-        self._session_settings_warm_task = None
-        if settings_task is not None and not settings_task.done():
-            settings_task.cancel()
-            try:
-                await settings_task
-            except asyncio.CancelledError:
-                pass
+            await _run_cleanup("核心追发媒体保护", followup_guard.close)
+
+        await _cancel_task("会话设置预热任务", "_session_settings_warm_task")
+
         credential_watch = getattr(self, "_qzone_credential_watch", None)
         self._qzone_credential_watch = None
         if credential_watch is not None:
-            await credential_watch.close()
+            await _run_cleanup("空间凭据监听", credential_watch.close)
+
         qzone_publisher = getattr(self, "_qzone_life_publisher", None)
         self._qzone_life_publisher = None
         if qzone_publisher is not None:
-            try:
-                await qzone_publisher.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 生活说说停机清理失败 error_type=%s", type(error).__name__)
+            await _run_cleanup("生活说说", qzone_publisher.close)
+
         video_fusion = getattr(self, "_video_fusion_service", None)
         self._video_fusion_service = None
         if video_fusion is not None:
-            try:
-                video_fusion.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 视频通道停机清理失败 error_type=%s", type(error).__name__)
-        startup_task = getattr(self, "_host_start_task", None)
-        self._host_start_task = None
-        if startup_task is not None and not startup_task.done():
-            startup_task.cancel()
-            try:
-                await startup_task
-            except asyncio.CancelledError:
-                pass
+            await _run_cleanup("视频通道", video_fusion.close)
+
+        await _cancel_task("宿主启动任务", "_host_start_task")
+
         automatic_backup = getattr(self, "_automatic_backup", None)
         self._automatic_backup = None
         if automatic_backup is not None:
-            try:
-                await automatic_backup.close()
-            except Exception as error:
-                logger.warning("[CompanionV2] 自动滚动备份停机清理失败 error_type=%s", type(error).__name__)
+            await _run_cleanup("自动滚动备份", automatic_backup.close)
+
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
+        self._retire_context_reset_marker = None
         if retire_reset_marker is not None:
-            retire_reset_marker()
-            self._retire_context_reset_marker = None
+            await _run_cleanup("上下文重置钩子", retire_reset_marker)
+
         setup_api = (getattr(self.staging, "_setup_api", None)
                      or getattr(getattr(self.staging, "web_api", None), "setup", None))
         if setup_api is not None and callable(getattr(setup_api, "aclose", None)):
-            try:
-                await setup_api.aclose()
-            except Exception as error:
-                logger.warning("[CompanionV2] 设置测试任务停机清理失败 error_type=%s", type(error).__name__)
+            await _run_cleanup("设置测试任务", setup_api.aclose)
+
         try:
             try:
-                await self.staging.terminate()
-                logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None
-                            else "[CompanionV2] 共享宿主正在收尾")
+                async def _terminate_staging() -> None:
+                    await self.staging.terminate()
+                    logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None
+                                else "[CompanionV2] 共享宿主正在收尾")
+
+                await _run_cleanup("共享宿主", _terminate_staging)
             finally:
-                try:
+                async def _close_huawei() -> None:
                     from .astrbot_host.huawei_health.service import close_all_huawei_health_services
                     await close_all_huawei_health_services()
-                except Exception as error:
-                    logger.warning("[CompanionV2] 华为健康服务停机清理失败 error_type=%s", type(error).__name__)
-                try:
+
+                async def _close_laya() -> None:
                     from .astrbot_host.laya_client import shutdown_laya_resources
                     await shutdown_laya_resources()
-                except Exception as error:
-                    logger.warning("[CompanionV2] Laya 资源停机清理失败 error_type=%s", type(error).__name__)
-                try:
+
+                def _close_balance() -> None:
                     from .astrbot_host.service_balance_script import shutdown_balance_script_workers
                     shutdown_balance_script_workers()
-                except Exception as error:
-                    logger.warning("[CompanionV2] 余额脚本线程池停机清理失败 error_type=%s", type(error).__name__)
+
+                await _run_cleanup("华为健康服务", _close_huawei)
+                await _run_cleanup("Laya 资源", _close_laya)
+                await _run_cleanup("余额脚本线程池", _close_balance)
         finally:
             global _ACTIVE_EXTENSION_API
             if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):

@@ -741,8 +741,103 @@ def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_wo
     return False
 
 
+_LEADING_REASONING_RE = re.compile(r"\A<(think|thinking)>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+_WHOLE_FENCE_RE = re.compile(r"\A```[A-Za-z0-9_-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```\Z", re.DOTALL)
+
+
+def _without_trailing_commas(text):
+    """Drop commas that directly precede ``}`` or ``]`` outside JSON strings."""
+    out = []
+    in_string = escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "," and text[index + 1:].lstrip()[:1] in ("}", "]"):
+            continue
+        out.append(char)
+    return "".join(out)
+
+
+def repair_decision_json(text, required_keys):
+    """Recover a decision object from lightly wrapped output, failing closed.
+
+    The only tolerated wrapping is one reasoning block at the very start, one
+    code fence around the whole remaining answer, and trailing commas. What is
+    left must be exactly one JSON object with unique keys; prose, arrays, stray
+    tags or several objects all return None, so a drop or skip can never be
+    repaired into a send.
+    """
+    answer = text.strip()
+    reasoning = _LEADING_REASONING_RE.match(answer)
+    if reasoning:
+        # Any other reasoning tag inside, opening or closing, means the block is not clean.
+        if re.search(r"</?think(?:ing)?>", reasoning.group(2), re.IGNORECASE):
+            return None
+        answer = answer[reasoning.end():].strip()
+    fence = _WHOLE_FENCE_RE.match(answer)
+    if fence:
+        answer = fence.group(1).strip()
+
+    def unique(items):
+        keys = [key for key, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+
+    try:
+        parsed = json.loads(answer, object_pairs_hook=unique)
+    except ValueError:
+        try:
+            parsed = json.loads(_without_trailing_commas(answer), object_pairs_hook=unique)
+        except ValueError:
+            return None
+    if type(parsed) is dict and set(required_keys) <= set(parsed):
+        return parsed
+    return None
+
+
+def parse_contact_json_object(text, *, required_keys=("decision", "text")):
+    """Decode a proactive JSON object with a fail-closed repair fallback.
+
+    Re-raises the original ``json.JSONDecodeError`` (a ``ValueError`` subclass) when
+    no unambiguous JSON object can be recovered, so callers that degrade unreadable
+    prose keep exact error semantics.
+    """
+    if not isinstance(text, str):
+        raise ValueError("contact output must use its explicit decision and bounded text contract")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as strict_error:
+        repaired = repair_decision_json(text, tuple(required_keys or ()))
+        if repaired is None:
+            raise strict_error
+        return repaired
+
+
+def normalize_contact_decision_data(raw_data, *, required_keys=("decision", "text")):
+    """Drop optional keys explicitly emitted as None while keeping required keys intact."""
+    if not isinstance(raw_data, dict):
+        return raw_data
+    required = set(required_keys)
+    return {
+        key: value
+        for key, value in raw_data.items()
+        if key in required or value is not None
+    }
+
+
 def contact_output(text, *, official_alert=None, require_confidence=False):
-    data = json.loads(text)
+    try:
+        raw_data = parse_contact_json_object(text, required_keys=("decision", "text"))
+    except ValueError as error:
+        raise ValueError("contact output must use its explicit decision and bounded text contract") from error
     allowed = {
         "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
         "visual_scene_worthy", "image_subject_mode", "voice_worthy",
@@ -750,9 +845,14 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
     allowed.update(("decision_confidence", "skip_reason"))
     if official_alert is not None:
         allowed.update({"coverage", "coverage_quote"})
-    confidence = data.get("decision_confidence") if isinstance(data, dict) else None
-    if (not isinstance(data, dict) or not {"decision", "text"}.issubset(data)
-            or set(data) - allowed
+    if not isinstance(raw_data, dict) or set(raw_data) - allowed:
+        raise ValueError("contact output must use its explicit decision and bounded text contract")
+    required = {"decision", "text"}
+    # Normalize optional fields explicitly emitted as null/None by strict-schema or
+    # degraded providers while keeping required keys strictly validated.
+    data = normalize_contact_decision_data(raw_data, required_keys=required)
+    confidence = data.get("decision_confidence")
+    if (not required.issubset(data)
             or data["decision"] not in ("send", "skip") or not isinstance(data["text"], str)
             or (require_confidence and type(confidence) not in (int, float))
             or (confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1))
@@ -761,22 +861,28 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
                 or type(data["skip_reason"]) is not str or data["skip_reason"] not in SKIP_REASONS))
             or any(type(data[name]) is not bool
                    for name in ("voice_intent", "poke_intent", "visual_scene_worthy", "voice_worthy")
-                   if name in data)
-            or ("image_subject_mode" in data and (
-                type(data["image_subject_mode"]) is not str
-                or data["image_subject_mode"] not in PROACTIVE_IMAGE_SUBJECT_MODES))
+                   if name in data)):
+        raise ValueError("contact output must use its explicit decision and bounded text contract")
+    if data["decision"] == "skip":
+        for name in ("reaction_intent", "voice_text", "image_prompt", "image_subject_mode"):
+            if name in data and (type(data[name]) is not str or len(data[name]) > 2000):
+                raise ValueError("contact output must use its explicit decision and bounded text contract")
+        if (data["text"]
+                or any(data.get(name) is True
+                       for name in ("voice_intent", "poke_intent", "visual_scene_worthy", "voice_worthy"))
+                or any(bool(data.get(name, "").strip())
+                       for name in ("reaction_intent", "voice_text", "image_prompt", "image_subject_mode"))):
+            raise ValueError("skipped contact must not contain a delivery body")
+        return None, None
+    if (("image_subject_mode" in data and (
+            type(data["image_subject_mode"]) is not str
+            or data["image_subject_mode"] not in PROACTIVE_IMAGE_SUBJECT_MODES))
             or ("voice_text" in data and (data.get("voice_intent") is not True and data.get("voice_worthy") is not True
                 or type(data["voice_text"]) is not str or not data["voice_text"].strip()
                 or len(data["voice_text"]) > 2000))
             or ("reaction_intent" in data and
                 (not isinstance(data["reaction_intent"], str) or len(data["reaction_intent"]) > 2000))):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
-    if data["decision"] == "skip":
-        if (data["text"] or data.get("reaction_intent") or "voice_intent" in data or "voice_text" in data
-                or "poke_intent" in data or "visual_scene_worthy" in data
-                or "image_subject_mode" in data or "voice_worthy" in data):
-            raise ValueError("skipped contact must not contain a delivery body")
-        return None, None
     if not data["text"].strip():
         raise ValueError("contact body cannot be empty")
     if official_alert is not None:

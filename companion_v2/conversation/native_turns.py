@@ -6,7 +6,7 @@ reply batches or platform receipts, and do not run a model or send a message.
 
 import asyncio
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import threading
 import time
@@ -49,6 +49,39 @@ def _inflight_map(runtime):
         except (AttributeError, TypeError):
             return None
     return mapping
+
+
+def _role_owner_key(context):
+    scope = getattr(context, "scope", None)
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    inst = getattr(scope, "installation_id", None)
+    bot = getattr(scope, "bot_id", None)
+    role_id = getattr(role, "subject_id", None)
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
+
+
+def _role_owner_from_json(raw_json):
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    try:
+        doc = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    rb = doc.get("role_binding") if "role_binding" in doc else doc
+    if not isinstance(rb, dict):
+        return None
+    scope = rb.get("scope") if isinstance(rb.get("scope"), dict) else {}
+    role = rb.get("role") if isinstance(rb.get("role"), dict) else {}
+    inst = scope.get("installation_id")
+    bot = scope.get("bot_id")
+    role_id = role.get("subject_id")
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
 
 
 def begin_inflight_turn(runtime, context_key, turn_id):
@@ -372,34 +405,35 @@ def latest_role_contexts(runtime, *, kind, limit=8):
     return resolve_rows_context(runtime, rows)
 
 
-def has_open_turn(runtime, context_key, *, scope_kind=None):
-    """True when any admitted turn for this context is still prepared or running."""
+def has_open_turn(runtime, context_key, *, scope_kind=None, after=None):
+    """True when an open turn for this context advanced after the given cutoff."""
     if not turns_available(runtime):
         return False
 
-    def _load() -> bool:
+    def _load():
         if scope_kind:
-            return runtime.read_one(
-                """SELECT 1 FROM conversation_native_turns
+            row = runtime.read_one(
+                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
                    WHERE scope_kind = ? AND context_key = ?
-                     AND generation_state IN ('prepared', 'running')
-                   LIMIT 1""",
+                     AND generation_state IN ('prepared', 'running')""",
                 (scope_kind, context_key),
-            ) is not None
-        return runtime.read_one(
-            """SELECT 1 FROM conversation_native_turns
+            )
+        else:
+            row = runtime.read_one(
+                """SELECT MAX(phase_at) AS active_at FROM conversation_native_turns
                WHERE context_key = ?
-                 AND generation_state IN ('prepared', 'running')
-               LIMIT 1""",
-            (context_key,),
-        ) is not None
+                 AND generation_state IN ('prepared', 'running')""",
+                (context_key,),
+            )
+        return row["active_at"] if row is not None else None
 
-    return cached_read(
+    active_at = cached_read(
         runtime,
         ("native_turns.has_open_turn", scope_kind or "", context_key),
         _NATIVE_TURN_TABLES,
         _load,
     )
+    return bool(active_at and (after is None or active_at > after))
 
 
 def latest_turn_activity(runtime, context_key, *, end=None, after=None):
@@ -450,13 +484,19 @@ def latest_assistant_reply_at(runtime, context_key, *, end=None):
         return None
 
 
-def foreground_busy(runtime, context):
+def open_turn_cutoff(at):
+    return stamp(at - timedelta(seconds=_INFLIGHT_TTL_SECONDS))
+
+
+def foreground_busy(runtime, context, *, at=None):
     if has_inflight_turn(runtime, context.key):
         return True
-    if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value):
+    cutoff = open_turn_cutoff(at) if at is not None else None
+    if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value, after=cutoff):
         return True
     row = latest_scope(runtime, context.scope)
-    return row is not None and row["generation_state"] in ("prepared", "running")
+    return bool(row is not None and row["generation_state"] in OPEN_TURN_STATES
+                and (cutoff is None or row["phase_at"] > cutoff))
 
 
 def input_event(messages, row, at):
@@ -572,13 +612,25 @@ class NativeConversationTurns:
             end_inflight_turn(self.runtime, context.key, turn_id)
 
     def sent(self, turn_id, observed_at, *, observation_id=None):
+        stamped = stamp(observed_at)
+        closed_context_key = None
         with self.runtime.transaction() as connection:
             if observation_id is not None:
                 connection.execute("""INSERT INTO conversation_native_sends(observation_id, turn_id, sent_at)
-                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamp(observed_at)))
-            connection.execute("""UPDATE conversation_native_turns SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
-                generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END
-                WHERE turn_id = ?""", (stamp(observed_at), turn_id))
+                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamped))
+            row = connection.execute(
+                """SELECT context_key, generation_state FROM conversation_native_turns WHERE turn_id = ?""",
+                (turn_id,),
+            ).fetchone()
+            if row is not None and row["generation_state"] == "prepared":
+                closed_context_key = row["context_key"]
+            connection.execute("""UPDATE conversation_native_turns
+                SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
+                    generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END,
+                    phase_at = CASE WHEN generation_state = 'prepared' THEN MAX(COALESCE(phase_at, ''), ?) ELSE phase_at END
+                WHERE turn_id = ?""", (stamped, stamped, turn_id))
+        if closed_context_key:
+            end_inflight_turn(self.runtime, closed_context_key, turn_id)
 
     def latest(self, context_key):
         return latest(self.runtime, context_key)
